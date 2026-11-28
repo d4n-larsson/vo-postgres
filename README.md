@@ -36,6 +36,25 @@ fn main() -> result[void] uses console, net("db.internal:5432"), entropy {
 failure is an `err` whose first word says its kind (`constraint`, `readonly`, `busy`, `error`, `auth`,
 `tls`, `timeout`, `connection`, `protocol`).
 
+## Tests
+
+```text
+VO=/path/to/vo python3 tests/postgres.py
+```
+
+`VO` names the vo binary (default: `vo` on `PATH`). These groups need no database: they run the
+package's own tests and talk to a scripted peer, `tests/postgres_server.py`. With `--server` the script
+also runs against a real PostgreSQL named by `VO_PG_TEST=host:port:database:user:password` (default
+`127.0.0.1:54329:vo:vo:secret`):
+
+```text
+docker run -d -e POSTGRES_PASSWORD=secret -e POSTGRES_USER=vo -e POSTGRES_DB=vo -p 127.0.0.1:54329:5432 postgres:17
+VO=/path/to/vo VOLANG=/path/to/volang python3 tests/postgres.py --server
+```
+
+`VOLANG` names a checkout of volang: the `move` group compares `tests/notes-api` with the SQLite form
+of the same service, volang's `examples/notes-api`. Without it that comparison is skipped.
+
 ## Releases
 
 A version is a tag `vMAJOR.MINOR.PATCH`. The package imports only `std`, so it has no `vo.packages`.

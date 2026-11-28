@@ -7,7 +7,7 @@ column readers), TLS with a verified server by default, and SCRAM-SHA-256 sign-i
 ## Add it
 
 ```text
-vo package main.vo postgres https://github.com/d4n-larsson/vo-postgres
+vo package main.vo postgres https://github.com/d4n-larsson/vo-postgres#src
 ```
 
 The package needs `net` (it connects to the server) and `entropy` (the random part of signing in).
@@ -57,4 +57,6 @@ of the same service, volang's `examples/notes-api`. Without it that comparison i
 
 ## Releases
 
-A version is a tag `vMAJOR.MINOR.PATCH`. The package imports only `std`, so it has no `vo.packages`.
+A version is a tag `vMAJOR.MINOR.PATCH`. The package is the folder `src/`. The tag 0.1.0 is older
+than that and has its files at the top: pin it without `#src`. The package imports only `std`, so it
+has no `vo.packages`.

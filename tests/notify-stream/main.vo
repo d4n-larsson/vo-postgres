@@ -1,0 +1,77 @@
+# A stream of notes: GET /events is an event stream fed by PostgreSQL notifications; POST /notes sends one.
+#   vo run main.vo                      serve on http://localhost:18433 with 4 workers until Ctrl-C
+#   curl -N localhost:18433/events      follows the stream; elsewhere: curl -d hello localhost:18433/notes
+# Each open stream holds one worker and one database connection: here at most 2 at a time.
+import postgres.client;
+import std.http;
+import std.sse;
+import std.web;
+
+fn database() -> result[client.Database[uses net]] uses net, entropy {
+    return client.connect(new client.Options {
+        host: "127.0.0.1",
+        port: 54329,
+        database: "vo",
+        user: "vo",
+        password: "secret",
+        plain_text: true,
+        connect_ms: 10000,
+        statement_ms: 30000
+    });
+}
+
+# Sends what the channel hears, and a keep-alive every 20 seconds, until the browser or the database leaves.
+fn follow[D: effects](db: client.Database[uses D], s: sse.EventStream[uses serve]) -> result[void]
+    uses serve, D {
+    let _ = try client.exec(db, client.sql("listen notes"), new list[client.Value]);
+    while true {
+        match try client.wait_notification(db, 20000) {
+            case some(n) {
+                let e = new sse.StreamEvent { name: "note", data: n.payload, id: "" };
+                try map_err(sse.send_event(s, e), sse.stream_error_text);
+            }
+            case none {
+                try map_err(sse.keep_alive(s), sse.stream_error_text);
+            }
+        }
+    }
+}
+
+fn events(n: int, r: http.Request, vars: map[str, str]) -> result[http.Response]
+    uses net, serve, entropy {
+    let options = new sse.StreamOptions { headers: new list[http.Header], max_open: 2 };
+    return ok(sse.serve_events(r, options, fn(s) {
+        let db = try database();
+        let ended = follow(db, s);
+        client.close(db);
+        return ended;
+    }));
+}
+
+fn add(n: int, r: http.Request, vars: map[str, str]) -> result[http.Response] uses net, entropy {
+    let db = try database();
+    let told = client.query(db, client.sql("select pg_notify('notes', ?)"), [
+        client.Value.text(r.body)
+    ]);
+    client.close(db);
+    let _ = try told;
+    return ok(web.no_content());
+}
+
+fn setup() -> result[int] {
+    return ok(0);
+}
+
+fn main() -> result[void] uses net("127.0.0.1:54329"), serve("18433"), entropy {
+    let routes: list[web.Route[int, uses net, serve, entropy]] = [
+        web.on_request("GET", "/events", events),
+        web.on_request("POST", "/notes", add)
+    ];
+    let app = new web.App[int, uses net, serve, entropy] {
+        routes: routes,
+        steps: new list[web.Step[int, uses net, serve, entropy]],
+        errors: new list[web.ErrorStatus]
+    };
+    try web.serve_app("18433", 4, setup, app);
+    return ok();
+}

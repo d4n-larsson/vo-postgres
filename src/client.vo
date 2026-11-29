@@ -16,6 +16,7 @@ import postgres.values;
 import postgres.wire;
 import std.bytes;
 import std.crypto;
+import std.option;
 import std.tcp;
 
 # Where and how to connect. Every field is given; the usual values are port 5432, plain_text false,
@@ -42,7 +43,7 @@ export record Options {
 }
 
 # An open, signed-in connection: from connect; close it with close. One made with `new` is refused.
-#     new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true }.closed is true
+#     new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }.closed is true
 export record Database[E: effects] {
     # The connection.
     conn: tcp.Conn[uses E];
@@ -54,6 +55,17 @@ export record Database[E: effects] {
     failed: bool;
     # Whether the connection was closed, by close or by a failure.
     closed: bool;
+    # Notifications that came with a statement's answer and were not yet returned, oldest first.
+    waiting: list[Notification];
+}
+
+# What another connection told a channel this one listens on: from wait_notification.
+#     new Notification { channel: "notes", payload: "42" }.payload is "42"
+export record Notification {
+    # The channel's name, as the server sends it.
+    channel: str;
+    # The text that was sent ("" when none).
+    payload: str;
 }
 
 # One SQL statement with ? parameters: sql("...") or parse_sql(s).
@@ -112,6 +124,14 @@ export fn parse_sql(text: str) -> result[Statement] {
     return ok(new Statement { text: text });
 }
 
+# What a closed connection answers: why, when unread notifications closed it.
+fn closed_text[E: effects](db: Database[uses E]) -> str {
+    if len(db.waiting) > 1000 {
+        return "connection: closed: more than 1000 notifications were not read (call wait_notification)";
+    }
+    return "connection: closed";
+}
+
 fn shut[E: effects](db: Database[uses E]) uses E {
     if not db.closed {
         set db.closed = true;
@@ -137,7 +157,8 @@ export fn connect(o: Options) -> result[Database[uses net]] uses net, entropy {
         statement_ms: o.statement_ms,
         in_transaction: false,
         failed: false,
-        closed: false
+        closed: false,
+        waiting: new list[Notification]
     };
     match signin.sign_in(c, o.user, o.database, o.password, o.connect_ms, nonce) {
         case ok() {
@@ -152,7 +173,7 @@ export fn connect(o: Options) -> result[Database[uses net]] uses net, entropy {
 
 # Tells the server goodbye and ends the connection; using the database afterwards returns
 # err("connection: closed"). Harmless to repeat.
-#     let db = new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true }; close(db); db.closed is true
+#     let db = new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }; close(db); db.closed is true
 export fn close[E: effects](db: Database[uses E]) uses E {
     if db.closed {
         return;
@@ -254,7 +275,7 @@ fn run[E: effects](
     params: list[Value]
 ) -> result[exchange.Answer] uses E {
     if db.closed {
-        return err("connection: closed");
+        return err(closed_text(db));
     }
     let r = try statement.rewrite(st.text);
     if r.count != len(params) {
@@ -269,6 +290,12 @@ fn run[E: effects](
     match exchange.round_trip(db.conn, r, fields, db.statement_ms) {
         case ok(o) {
             set db.failed = o.failed;
+            for n in o.notified {
+                push(db.waiting, new Notification { channel: n.channel, payload: n.payload });
+            }
+            if len(db.waiting) > 1000 {
+                shut(db);
+            }
             if o.problem != "" {
                 return err(o.problem);
             }
@@ -285,7 +312,7 @@ fn run[E: effects](
 
 # Runs a statement that changes data or the schema, with its ? parameters in order (needs the
 # database's effects).
-#     exec(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true }, sql("create table t(x int)"), new list[Value]) == err("connection: closed") is true
+#     exec(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, sql("create table t(x int)"), new list[Value]) == err("connection: closed") is true
 export fn exec[E: effects](
     db: Database[uses E],
     st: Statement,
@@ -297,7 +324,7 @@ export fn exec[E: effects](
 
 # Runs a statement that returns rows, with its ? parameters in order: every row (needs the
 # database's effects).
-#     query(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true }, sql("select ?"), new list[Value]) == err("connection: closed") is true
+#     query(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, sql("select ?"), new list[Value]) == err("connection: closed") is true
 export fn query[E: effects](
     db: Database[uses E],
     st: Statement,
@@ -315,6 +342,77 @@ export fn query[E: effects](
     return ok(rows);
 }
 
+# The next notification on a connection that ran `listen CHANNEL`, waiting at most ms (1 to 600000):
+# none when nothing came, and the connection is as it was. Notifications that came with the answers
+# of earlier statements (at most 1000 are kept) are returned first. Sends nothing. Not inside
+# transaction. Any other err closes the connection: connect and listen again, then load the state.
+#     wait_notification(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, 1000) == err("connection: closed") is true
+export fn wait_notification[E: effects](
+    db: Database[uses E],
+    ms: int
+) -> result[option.Option[Notification]] uses E {
+    if db.closed {
+        return err(closed_text(db));
+    }
+    if db.in_transaction {
+        return err(
+            "error: a transaction cannot wait for notifications: the server sends none until it ends"
+        );
+    }
+    if ms < 1 or ms > 600000 {
+        return err("error: the time limit must be 1 to 600000 milliseconds");
+    }
+    if len(db.waiting) > 0 {
+        let first = db.waiting[0];
+        # ponytail: shifts the list (at most 1000 items); an index if the bound grows
+        set db.waiting = slice(db.waiting, 1, len(db.waiting));
+        return ok(option.Option.some(first));
+    }
+    while true {
+        # ponytail: a skipped notice starts the limit again; a deadline needs a clock, which is an effect
+        match link.receive_idle(db.conn, ms, db.statement_ms) {
+            case ok(o) {
+                match o {
+                    case none {
+                        return ok(option.Option.none);
+                    }
+                    case some(m) {
+                        if m.kind == 65 {
+                            match wire.notification(m.body) {
+                                case ok(n) {
+                                    return ok(
+                                        option.Option.some(new Notification {
+                                            channel: n.channel,
+                                            payload: n.payload
+                                        })
+                                    );
+                                }
+                                case err(e) {
+                                    shut(db);
+                                    return err(e);
+                                }
+                            }
+                        }
+                        if m.kind != 78 and m.kind != 83 {
+                            shut(db);
+                            if m.kind == 69 {
+                                return err(wire.failure_text(try wire.failure(m.body), 0));
+                            }
+                            return err(
+                                "protocol: an unexpected message while waiting for a notification"
+                            );
+                        }
+                    }
+                }
+            }
+            case err(e) {
+                shut(db);
+                return err(e);
+            }
+        }
+    }
+}
+
 fn roll_back[E: effects](db: Database[uses E]) uses E {
     match run(db, sql("rollback"), new list[Value]) {
         case ok(_) {
@@ -326,7 +424,7 @@ fn roll_back[E: effects](db: Database[uses E]) uses E {
 
 # Runs f inside a transaction: committed when f returns ok, rolled back when it returns err (which is
 # returned). A transaction inside another is an err, and so is one in which a statement failed.
-#     let f: fn() -> result[int] = fn() => ok(5); transaction(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true }, f) == err("connection: closed") is true
+#     let f: fn() -> result[int] = fn() => ok(5); transaction(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, f) == err("connection: closed") is true
 export fn transaction[T, E: effects, F: effects](
     db: Database[uses E],
     f: fn() -> result[T] uses F

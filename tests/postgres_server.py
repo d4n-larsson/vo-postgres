@@ -22,6 +22,14 @@ Scripts:
   closes-in-commit      answers everything but `commit`, where it closes
   server-error          answers every statement with an error at position 8
   garbage               answers the first statement with malformed bytes chosen by --seed
+  notify-idle           after the first answer: a notice, a setting change, notifications a|1 and b|
+  notify-slow-head      after the first answer: 3 bytes of notification a|slow, 400 ms later the rest
+  notify-stalls-body    after the first answer: the head and half the body of a notification
+  notify-in-answer      notifications c|1, c|2, c|3 among each answer's messages
+  notify-flood          1,001 notifications c|1 ... among the first answer's messages (--seed N: N of them)
+  closes-idle           closes 100 ms after the first answer
+  error-idle            100 ms after the first answer: error 57P01, then closes
+  row-idle              100 ms after the first answer: a data row nobody asked for
 
 --capture FILE appends every byte the peer receives (after TLS, the decrypted bytes).
 """
@@ -95,6 +103,45 @@ def one_row(tag=b"SELECT 1"):
     desc = struct.pack(">H", 1) + b"x\0" + struct.pack(">IHIhiH", 0, 0, 23, 4, -1, 0)
     row = struct.pack(">H", 1) + struct.pack(">i", 1) + b"1"
     return msg(b"1") + msg(b"2") + msg(b"T", desc) + msg(b"D", row) + msg(b"C", tag + b"\0") + READY
+
+
+def notification(channel, payload, pid=1):
+    return msg(b"A", struct.pack(">I", pid) + channel.encode() + b"\0" + payload.encode() + b"\0")
+
+
+def in_answer(a, count):
+    """Bytes the script puts among the messages of answer number `count`, before ReadyForQuery."""
+    if a.script == "notify-in-answer":
+        return b"".join(notification("c", str(i)) for i in (1, 2, 3))
+    if a.script == "notify-flood" and count == 1:
+        n = 1001 if a.seed == 1 else a.seed
+        return b"".join(notification("c", str(i + 1)) for i in range(n))
+    return b""
+
+
+def after_answer(c, a, count):
+    """What the script does on its own once answer number `count` is sent."""
+    if count != 1:
+        return
+    if a.script == "notify-idle":
+        c.send(msg(b"N", b"SNOTICE\0Mhello\0\0") + msg(b"S", b"TimeZone\0UTC\0"))
+        c.send(notification("a", "1") + notification("b", ""))
+    if a.script == "notify-slow-head":
+        data = notification("a", "slow")
+        c.send(data[:3])
+        time.sleep(0.4)
+        c.send(data[3:])
+    if a.script == "notify-stalls-body":
+        c.send(notification("a", "never whole")[:10])
+    if a.script in ("closes-idle", "error-idle", "row-idle"):
+        time.sleep(0.1)
+    if a.script == "closes-idle":
+        raise Closed()
+    if a.script == "error-idle":
+        c.send(error("57P01", "terminating connection due to administrator command"))
+        raise Closed()
+    if a.script == "row-idle":
+        c.send(msg(b"D", struct.pack(">H", 1) + struct.pack(">i", 1) + b"1"))
 
 
 def scram(c, a):
@@ -177,6 +224,7 @@ def garbage(seed):
 
 
 def statements(c, a):
+    count = 0
     while True:
         text = b""
         while True:
@@ -205,10 +253,12 @@ def statements(c, a):
             continue
         tag = b"SELECT 1"
         word = text.split(b" ")[0].upper()
+        count += 1
+        answer = one_row(tag)
         if word in (b"BEGIN", b"COMMIT", b"ROLLBACK"):
-            c.send(msg(b"1") + msg(b"2") + msg(b"n") + msg(b"C", word + b"\0") + READY)
-            continue
-        c.send(one_row(tag))
+            answer = msg(b"1") + msg(b"2") + msg(b"n") + msg(b"C", word + b"\0") + READY
+        c.send(answer[:-len(READY)] + in_answer(a, count) + READY)
+        after_answer(c, a, count)
 
 
 def serve(sock, a):

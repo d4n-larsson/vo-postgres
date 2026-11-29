@@ -8,7 +8,7 @@ import postgres.wire;
 import std.tcp;
 
 # What one statement gave.
-#     new Answer { names: new list[str], kinds: new list[Kind], rows: new list[list[Field]], changed: 0, problem: "", failed: false }.changed is 0
+#     new Answer { names: new list[str], kinds: new list[Kind], rows: new list[list[Field]], changed: 0, problem: "", failed: false, notified: new list[Notified] }.changed is 0
 export record Answer {
     # The column names.
     names: list[str];
@@ -22,10 +22,12 @@ export record Answer {
     problem: str;
     # Whether the open transaction failed (the server's status after the statement).
     failed: bool;
+    # The notifications that came among the answer's messages, in order.
+    notified: list[wire.Notified];
 }
 
 # One message of the answer into a; true when it was the last one.
-#     let a = new Answer { names: new list[str], kinds: new list[Kind], rows: new list[list[Field]], changed: 0, problem: "", failed: false }; take(new Message { kind: 90, body: std.bytes.from_ints([69]) }, new Rewritten { text: "", count: 0, made: [""], written: [""] }, a) == ok(true) and a.failed is true
+#     let a = new Answer { names: new list[str], kinds: new list[Kind], rows: new list[list[Field]], changed: 0, problem: "", failed: false, notified: new list[Notified] }; take(new Message { kind: 90, body: std.bytes.from_ints([69]) }, new Rewritten { text: "", count: 0, made: [""], written: [""] }, a) == ok(true) and a.failed is true
 export fn take(m: link.Message, r: statement.Rewritten, a: Answer) -> result[bool] {
     if m.kind == 90 {
         set a.failed = len(m.body) == 1 and m.body[0] == 69;
@@ -51,7 +53,9 @@ export fn take(m: link.Message, r: statement.Rewritten, a: Answer) -> result[boo
             set position = statement.source_position(r, f.position);
         }
         set a.problem = wire.failure_text(f, position);
-    } else if m.kind != 49 and m.kind != 50 and m.kind != 110 and m.kind != 78 and m.kind != 83 and m.kind != 65 and m.kind != 73 {
+    } else if m.kind == 65 {
+        push(a.notified, try wire.notification(m.body));
+    } else if m.kind != 49 and m.kind != 50 and m.kind != 110 and m.kind != 78 and m.kind != 83 and m.kind != 73 {
         return err("protocol: an unexpected message in the answer to a statement");
     }
     return ok(false);
@@ -72,7 +76,8 @@ export fn round_trip[E: effects](
         rows: new list[list[wire.Field]],
         changed: 0,
         problem: "",
-        failed: false
+        failed: false,
+        notified: new list[wire.Notified]
     };
     var done = false;
     while not done {

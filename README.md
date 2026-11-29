@@ -36,6 +36,49 @@ fn main() -> result[void] uses console, net("db.internal:5432"), entropy {
 failure is an `err` whose first word says its kind (`constraint`, `readonly`, `busy`, `error`, `auth`,
 `tls`, `timeout`, `connection`, `protocol`).
 
+## Notifications
+
+Listening and notifying are statements: `exec(db, sql("listen notes"), ...)` and
+`query(db, sql("select pg_notify('notes', ?)"), [Value.text("42")])`. `wait_notification(db, ms)`
+waits for the next one on a connection that listens: `some` with its channel and payload, or `none`
+when `ms` passed, after which the connection is as it was. A service that pushes changes to browsers
+holds one connection per stream (`std.sse`), as `tests/notify-stream/main.vo` does:
+
+```text
+fn follow[D: effects](db: client.Database[uses D], s: sse.EventStream[uses serve]) -> result[void]
+    uses serve, D {
+    let _ = try client.exec(db, client.sql("listen notes"), new list[client.Value]);
+    while true {
+        match try client.wait_notification(db, 20000) {
+            case some(n) {
+                let e = new sse.StreamEvent { name: "note", data: n.payload, id: "" };
+                try map_err(sse.send_event(s, e), sse.stream_error_text);
+            }
+            case none {
+                try map_err(sse.keep_alive(s), sse.stream_error_text);
+            }
+        }
+    }
+}
+```
+
+The keep-alive is how the loop learns that the browser left. Any `err` of the wait but a wrong `ms`
+or a call inside `transaction` closes the connection; the stream ends, the browser's `EventSource`
+connects again, and the service connects and listens again.
+
+What to know:
+
+- Each open stream holds one worker and one database connection. Keep the stream route's `max_open`
+  (at most 63) under the worker count and under the server's `max_connections`.
+- The server keeps nothing for a connection that was not listening: send the current state when a
+  stream opens, then the notifications.
+- A notification sent inside a transaction arrives when it commits, and never when it rolls back;
+  equal ones of one transaction arrive once. A connection also hears its own.
+- Give the listening connection nothing else to do. Notifications that come while it runs a statement
+  are kept for the next waits, up to 1,000; with one more the connection is closed, and every call on
+  it says `connection: closed: more than 1000 notifications were not read (call wait_notification)`.
+- A notice or a setting change from the server starts the wait's time limit again.
+
 ## Tests
 
 ```text
@@ -52,6 +95,13 @@ docker run -d -e POSTGRES_PASSWORD=secret -e POSTGRES_USER=vo -e POSTGRES_DB=vo 
 VO=/path/to/vo VOLANG=/path/to/volang python3 tests/postgres.py --server
 ```
 
+The `notify` group (scripted peer) and the `listen` group (real server) cover notifications; `listen`
+also runs `tests/notify-stream` and takes about four minutes (1,000 waits of 200 ms).
+
+The `move` group runs `tests/notes-api`, which connects to `127.0.0.1:54329` whatever `VO_PG_TEST`
+says, ends the user's other connections there and drops the table `notes`: run it only against a
+database made for these tests.
+
 `VOLANG` names a checkout of volang: the `move` group compares `tests/notes-api` with the SQLite form
 of the same service, volang's `examples/notes-api`. Without it that comparison is skipped.
 
@@ -60,3 +110,6 @@ of the same service, volang's `examples/notes-api`. Without it that comparison i
 A version is a tag `vMAJOR.MINOR.PATCH`. The package is the folder `src/`. The tag 0.1.0 is older
 than that and has its files at the top: pin it without `#src`. The package imports only `std`, so it
 has no `vo.packages`.
+
+- **0.3.0**: `wait_notification` and `Notification` (LISTEN/NOTIFY). `Database` has a new field: a
+  program that builds one with `new` adds `waiting: new list[Notification]`.

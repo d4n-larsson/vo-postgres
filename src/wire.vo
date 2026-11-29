@@ -34,6 +34,15 @@ export record Failure {
     position: int;
 }
 
+# A notification: the channel it was sent to and its text.
+#     new Notified { channel: "a", payload: "" }.channel is "a"
+export record Notified {
+    # The channel's name.
+    channel: str;
+    # The text sent with it ("" when none).
+    payload: str;
+}
+
 # Appends n as two bytes, big-endian.
 export fn put16(out: list[int], n: int) {
     push(out, n / 256 % 256);
@@ -273,6 +282,18 @@ export fn failure(body: bytes) -> result[Failure] {
     return ok(new Failure { code: code, message: text_value, position: position });
 }
 
+# A notification as the server sends it: the sender's process (not kept), the channel, the payload.
+#     notification(bytes.from_ints([0, 0, 0, 1, 97, 0, 98, 0])) == ok(new Notified { channel: "a", payload: "b" }) is true
+export fn notification(body: bytes) -> result[Notified] {
+    let _ = try read32(body, 0);
+    let end = try text_end(body, 4);
+    let last = try text_end(body, end + 1);
+    return ok(new Notified {
+        channel: try text_at(body, 4, end),
+        payload: try text_at(body, end + 1, last)
+    });
+}
+
 # The columns a row description names.
 #     columns(bytes.from_ints([0, 0])) == ok(new list[Column]) is true
 export fn columns(body: bytes) -> result[list[Column]] {
@@ -472,6 +493,20 @@ test "reading an error, columns, a row and a tag" {
     expect_eq(changed(bytes.from_ints(t)), 5);
     expect_eq(changed(bytes.from_text("SELECT 3")), 0);
     expect_eq(changed(bytes.from_text("CREATE TABLE")), 0);
+}
+
+test "a notification" {
+    expect_eq(notification(bytes.from_ints([0, 0, 0, 9, 99, 104, 0, 0])), ok(new Notified {
+        channel: "ch",
+        payload: ""
+    }));
+    expect_eq(notification(bytes.from_ints([0, 0, 0, 9, 99, 104, 0, 120])), err(
+        "protocol: a text in a message does not end"
+    ));
+    expect_eq(notification(bytes.from_ints([0, 0])), err("protocol: a message is cut short"));
+    expect_eq(notification(bytes.from_ints([0, 0, 0, 9, 255, 0, 0])), err(
+        "protocol: a text in a message is not UTF-8"
+    ));
 }
 
 test "failure names" {

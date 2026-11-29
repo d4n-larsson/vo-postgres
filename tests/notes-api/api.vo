@@ -194,7 +194,8 @@ fn memory() -> Notes[uses net] uses Storage {
                     statement_ms: 1,
                     in_transaction: false,
                     failed: false,
-                    closed: true
+                    closed: true,
+                    waiting: new list[client.Notification]
                 }
             };
         }

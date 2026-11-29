@@ -3,6 +3,7 @@
 # failures as this package's failure names. Not part of the package's API: import postgres.client.
 import postgres.wire;
 import std.bytes;
+import std.option;
 import std.tcp;
 import std.text;
 
@@ -93,10 +94,8 @@ export fn deliver[E: effects](c: tcp.Conn[uses E], data: bytes, ms: int) -> resu
     return map_err(tcp.write_all(c, data, ms), failed);
 }
 
-# The next message, each wait within ms. A length under 4 or over 1 GiB is `protocol:`.
-#     receive(new Conn { id: 0, peer: "" }, 1000) == err("connection: the connection is closed") is true
-export fn receive[E: effects](c: tcp.Conn[uses E], ms: int) -> result[Message] uses E {
-    let head = try map_err(tcp.read_exact(c, 5, ms), failed);
+# The rest of the message whose first five bytes are head, each wait within ms.
+fn body_of[E: effects](c: tcp.Conn[uses E], head: bytes, ms: int) -> result[Message] uses E {
     let size = try wire.read32(head, 1) - 4;
     if size < 0 or size > 1073741824 {
         return err("protocol: a message has an impossible length");
@@ -109,6 +108,33 @@ export fn receive[E: effects](c: tcp.Conn[uses E], ms: int) -> result[Message] u
         set left = left - len(part);
     }
     return ok(new Message { kind: head[0], body: body });
+}
+
+# The next message, each wait within ms. A length under 4 or over 1 GiB is `protocol:`.
+#     receive(new Conn { id: 0, peer: "" }, 1000) == err("connection: the connection is closed") is true
+export fn receive[E: effects](c: tcp.Conn[uses E], ms: int) -> result[Message] uses E {
+    return body_of(c, try map_err(tcp.read_exact(c, 5, ms), failed), ms);
+}
+
+# A message the server sends on its own: none when its first five bytes did not come within ms (what
+# came stays for the next read); once they came, the rest within body_ms.
+#     receive_idle(new Conn { id: 0, peer: "" }, 1000, 1000) == err("connection: the connection is closed") is true
+export fn receive_idle[E: effects](
+    c: tcp.Conn[uses E],
+    ms: int,
+    body_ms: int
+) -> result[option.Option[Message]] uses E {
+    match tcp.read_exact(c, 5, ms) {
+        case ok(head) {
+            return ok(option.Option.some(try body_of(c, head, body_ms)));
+        }
+        case err(e) {
+            if e == tcp.TcpError.timed_out {
+                return ok(option.Option.none);
+            }
+            return err(failed(e));
+        }
+    }
 }
 
 # Closes the connection.

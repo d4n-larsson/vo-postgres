@@ -2,8 +2,8 @@
 """The tests of the postgres package.
 
   postgres.py                 the groups that need no database (part of `make test`):
-                              unit, connect, auth, failures, fuzz, replay, parity, docs
-  postgres.py --server        also query, types, tx, hostile, move against a real PostgreSQL:
+                              unit, connect, auth, failures, fuzz, replay, parity, docs, notify
+  postgres.py --server        also query, types, tx, hostile, move, listen against a real PostgreSQL:
                               VO_PG_TEST=host:port:database:user:password
                               (default 127.0.0.1:54329:vo:vo:secret, `docker run -d -e POSTGRES_PASSWORD=secret
                               -e POSTGRES_USER=vo -e POSTGRES_DB=vo -p 127.0.0.1:54329:5432 postgres:17`)
@@ -39,9 +39,9 @@ MODULES = ["statement", "wire", "values", "scram", "link", "signin", "exchange",
 failures = []
 cases = 0
 
-ITEMS = ["Changes", "Database", "Options", "Row", "Statement", "Value", "bytes_column", "close", "connect",
+ITEMS = ["Changes", "Database", "Notification", "Options", "Row", "Statement", "Value", "bytes_column", "close", "connect",
          "exec", "float_column", "int_column", "is_null", "parse_sql", "query", "sql", "text_column", "time_column",
-         "transaction", "value_column"]
+         "transaction", "value_column", "wait_notification"]
 PRELUDE = "".join(f"import postgres.client.{n};\n" for n in ITEMS) + """import std.bytes;
 
 fn options(port: int, password: str, plain: bool, ms: int) -> Options {
@@ -193,7 +193,7 @@ def vo(d, words, timeout=120):
 def run(d, src, name="p.vo", extra=(), timeout=120):
     with open(os.path.join(d, name), "w") as f:
         f.write(text_migrate(src)[0])
-    return vo(d, ["run", "--timeout", str(60 * SLOW)] + list(extra) + [name], timeout)
+    return vo(d, ["run", "--timeout", str(max(60, timeout - 60) * SLOW)] + list(extra) + [name], timeout)
 
 
 def project():
@@ -680,6 +680,339 @@ SHARED = ["Statement", "Value", "Row", "Changes", "sql", "parse_sql", "exec", "q
           "float_column", "text_column", "bytes_column", "is_null"]
 
 
+# ---------------------------------------------------------------- notify (the scripted peer), listen (a real server)
+
+HEARD = """
+fn heard[D: effects](db: Database[D], ms: int) -> str uses D {
+    match wait_notification(db, ms) {
+        case ok(o) {
+            match o {
+                case some(n) {
+                    return n.channel + "|" + n.payload;
+                }
+                case none {
+                    return "none";
+                }
+            }
+        }
+        case err(e) {
+            return e;
+        }
+    }
+}
+
+fn inside[D: effects](db: Database[D]) -> result[int] uses D {
+    let _ = try wait_notification(db, 100);
+    return ok(1);
+}
+
+fn shown_int(r: result[int]) -> str {
+    match r {
+        case ok(n) {
+            return "ok " + str(n);
+        }
+        case err(e) {
+            return e;
+        }
+    }
+}
+"""
+ROW = "1 rows: x=integer 1"
+NOT_READ = "connection: closed: more than 1000 notifications were not read (call wait_notification)"
+UNEXPECTED = "protocol: an unexpected message while waiting for a notification"
+NO_TX = "error: a transaction cannot wait for notifications: the server sends none until it ends"
+RANGE = "error: the time limit must be 1 to 600000 milliseconds"
+
+
+def hear(ms, times=1):
+    return "\n".join([f"    print(heard(db, {ms}));"] * times)
+
+
+def group_notify(d):
+    def peer_run(script, body, *args, ms=5000):
+        with Peer(script, *args) as p:
+            t0 = time.time()
+            code, out, err = run(d, program(body, Target(port=p.port), extra=HEARD, ms=ms))
+            return code, out, time.time() - t0, err
+
+    code, out, _, err = peer_run("notify-idle", ONE + "\n" + hear(5000, 2))
+    lines("notify/a notice and a setting change are skipped, notifications returned in order", (code, out),
+          (0, ["connected", ROW, "a|1", "b|"]))
+    code, out, _, err = peer_run("notify-slow-head", "\n".join([ONE, hear(200), hear(2000), ONE]))
+    lines("notify/a head that comes late is read whole by the next wait", (code, out),
+          (0, ["connected", ROW, "none", "a|slow", ROW]))
+    code, out, took, err = peer_run("notify-stalls-body", "\n".join([ONE, hear(5000), hear(100)]), ms=300)
+    lines("notify/a message that does not finish closes the connection", (code, out),
+          (0, ["connected", ROW, "timeout: the server did not answer within the time limit", "connection: closed"]))
+    case("notify/within the statement limit", took < 5 * SLOW, f"{took:.1f} s")
+    code, out, _, err = peer_run("plain-ok", "\n".join([hear(0), hear(-1), hear(600001), ONE]))
+    lines("notify/the time limit's range", (code, out), (0, ["connected", RANGE, RANGE, RANGE, ROW]))
+    sizes = []
+    for n, body in enumerate([ONE, ONE + "\n" + hear(50, 10)]):
+        capture = os.path.join(d, f"idle{n}.bin")
+        code, out, _, err = peer_run("plain-ok", body, "--capture", capture)
+        time.sleep(0.2)
+        sizes.append((code, len(out), os.path.getsize(capture)))
+    case("notify/ten waits send the server nothing (SC-005)",
+         sizes[0][0] == 0 and sizes[1][:2] == (0, 12) and sizes[0][2] == sizes[1][2] > 50, f"{sizes}")
+    code, out, _, err = peer_run("notify-in-answer", "\n".join([ONE, hear(50, 4), ONE, ONE, hear(50, 7)]))
+    three = ["c|1", "c|2", "c|3"]
+    lines("notify/notifications in an answer are kept, in order", (code, out),
+          (0, ["connected", ROW] + three + ["none", ROW, ROW] + three + three + ["none"]))
+    code, out, _, err = peer_run("notify-flood", "\n".join([ONE, hear(50), ONE]))
+    lines("notify/1,001 unread close the connection; the statement keeps its result", (code, out),
+          (0, ["connected", ROW, NOT_READ, NOT_READ]))
+    counted = """    var good = 0;
+    for i in 0..1000 {
+        if heard(db, 50) == "c|" + str(i + 1) {
+            set good = good + 1;
+        }
+    }
+    print(str(good));"""
+    code, out, _, err = peer_run("notify-flood", "\n".join([ONE, counted, hear(50), ONE]), "--seed", "1000")
+    lines("notify/1,000 are kept and the connection stays open", (code, out), (0, ["connected", ROW, "1000", "none", ROW]))
+    body = '    print(shown_int(transaction(db, fn() => inside(db))));\n' + ONE
+    code, out, _, err = peer_run("plain-ok", body)
+    lines("notify/a transaction cannot wait", (code, out), (0, ["connected", NO_TX, ROW]))
+    for script, want in (("closes-idle", "connection: "), ("error-idle", "error: 57P01 terminating connection due to administrator command"),
+                         ("row-idle", UNEXPECTED)):
+        code, out, took, err = peer_run(script, "\n".join([ONE, hear(10000), hear(100)]))
+        case(f"notify/{script} ends the wait at once and closes",
+             code == 0 and len(out) == 4 and out[2].startswith(want) and out[3] == "connection: closed" and took < 5 * SLOW,
+             f"{code} {out} {took:.1f} s {err[-200:]}")
+    code, out, _, err = peer_run("plain-ok", "    close(db);\n" + hear(100))
+    lines("notify/a closed connection", (code, out), (0, ["connected", "connection: closed"]))
+
+
+    work = stream_project(d, "notify-check")
+    code, out, err = vo(work, ["check", "main.vo"])
+    case("notify/the example service compiles", code == 0 and not [l for l in out if "warning[" in l and "W0504" not in l],
+         f"{code} {out[:6]}")
+
+
+def stream_project(d, name):
+    """tests/notify-stream copied into the project, with the package pinned."""
+    work = os.path.join(d, name)
+    shutil.copytree(os.path.join(ROOT, "tests", "notify-stream"), work)
+    code, out, err = vo(work, ["package", "main.vo", "postgres", "../pkg/postgres"])
+    if code != 0:
+        case("the example pins the package", False, f"{code} {out} {err}")
+    return work
+
+
+def stream_case(d, t):
+    """The example end to end: one request holds the stream, a second notifies, the first gets the event."""
+    import signal
+    import socket
+    work = stream_project(d, "notify-run")
+    port = free_port()
+    path = os.path.join(work, "main.vo")
+    src = open(path).read().replace("127.0.0.1", t.host).replace("54329", str(t.port)).replace("18433", str(port))
+    with open(path, "w") as f:
+        f.write(src)
+    p = subprocess.Popen([VO, "run", "main.vo"], cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+    got, took = b"", -1.0
+    try:
+        for _ in range(100 * SLOW):
+            try:
+                stream = socket.create_connection(("127.0.0.1", port), timeout=1)
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise OSError("the service did not start")
+        stream.settimeout(5 * SLOW)
+        stream.sendall(b"GET /events HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")
+        while b"\r\n\r\n" not in got:
+            got += stream.recv(4096)
+        time.sleep(0.5 * SLOW)  # the handler connects and listens
+        t0 = time.time()
+        post = socket.create_connection(("127.0.0.1", port), timeout=5 * SLOW)
+        post.sendall(b"POST /notes HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+        while b"data: hello" not in got:
+            got += stream.recv(4096)
+        took = time.time() - t0
+        answer = post.recv(4096)
+        post.close()
+        stream.close()
+        case("listen/the example: the notifying request is answered 204", answer.startswith(b"HTTP/1.1 204"), answer[:60])
+    except OSError as e:
+        got += b" | " + str(e).encode()
+    finally:
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=30)
+        p.stderr.close()
+    case("listen/the example: a stream gets the event another request notified, within 1 s (SC-001)",
+         b"event: note" in got and b"data: hello" in got and 0 <= took < 1 * SLOW, f"{took:.2f} s {got[-300:]}")
+
+
+LISTEN_EXTRA = HEARD + """
+fn tell[D: effects](db: Database[D], channel: str, payload: str) uses D, console {
+    match query(db, sql("select pg_notify(?, ?)"), [Value.text(channel), Value.text(payload)]) {
+        case ok(_) {
+        }
+        case err(e) {
+            print(e);
+        }
+    }
+}
+
+fn done(r: result[list[Row]]) uses console {
+    match r {
+        case ok(_) {
+        }
+        case err(e) {
+            print(e);
+        }
+    }
+}
+
+fn number(r: result[list[Row]]) -> int {
+    match r {
+        case ok(rs) {
+            match int_column(rs[0], "n") {
+                case ok(n) {
+                    return n;
+                }
+                case err(_) {
+                    return -1;
+                }
+            }
+        }
+        case err(_) {
+            return -1;
+        }
+    }
+}
+"""
+LISTEN = """    match connect({OPTIONS}) {
+        case ok(b) {
+            print(did(exec(db, sql("listen replies"), none())));
+            tell(b, "replies", "42");
+            print(heard(db, 2000));
+            print(did(exec(db, sql("listen other"), none())));
+            tell(b, "other", "x");
+            tell(b, "replies", "y");
+            print(heard(db, 2000));
+            print(heard(db, 2000));
+            print(heard(b, 200));
+            var good = 0;
+            for batch in 0..20 {
+                let from = batch * 500;
+                done(query(b, sql("select pg_notify('replies', g::text) from generate_series(?::int, ?::int) g"),
+                    [Value.integer(from), Value.integer(from + 499)]));
+                for i in 0..500 {
+                    if heard(db, 2000) == "replies|" + str(from + i) {
+                        set good = good + 1;
+                    }
+                }
+            }
+            print("in order: " + str(good));
+            print(heard(db, 100));
+            var long = "";
+            for _ in 0..2666 {
+                set long = long + "aå";
+            }
+            set long = long + "z";
+            tell(b, "replies", long);
+            print(str(heard(db, 2000) == "replies|" + long));
+            tell(b, "replies", "before a statement");
+            print(rows(query(db, sql("select 1 as x"), none())));
+            print(heard(db, 100));
+            for i in 0..1000 {
+                tell(b, "replies", str(i));
+            }
+            print(rows(query(db, sql("select 1 as x"), none())));
+            set good = 0;
+            for i in 0..1000 {
+                if heard(db, 100) == "replies|" + str(i) {
+                    set good = good + 1;
+                }
+            }
+            print("kept: " + str(good));
+            print(shown_int(transaction(db, fn() => inside(db))));
+            print(rows(query(db, sql("select 1 as x"), none())));
+            print(did(exec(b, sql("listen own"), none())));
+            tell(b, "own", "mine");
+            print(heard(b, 2000));
+            let pid = number(query(db, sql("select pg_backend_pid() as n"), none()));
+            done(query(b, sql("select pg_terminate_backend(?)"), [Value.integer(pid)]));
+            print(str(text.starts_with(heard(db, 10000), "error: 57P01")));
+            print(heard(db, 100));
+            close(b);
+        }
+        case err(e) {
+            print(e);
+        }
+    }"""
+LISTEN_OUT = ["connected", "changed 0 last_id 0", "replies|42", "changed 0 last_id 0", "other|x", "replies|y", "none",
+              "in order: 10000", "none", "true", ROW, "replies|before a statement", ROW, "kept: 1000", NO_TX, ROW,
+              "changed 0 last_id 0", "own|mine", "true", "connection: closed"]
+QUIET = """    print(did(exec(db, sql("listen quiet"), none())));
+    var worst = 0;
+    var early = 0;
+    var all_none = true;
+    for _ in 0..{N} {
+        let t0 = now_ms();
+        if heard(db, 200) != "none" {
+            set all_none = false;
+        }
+        let late = now_ms() - t0 - 200;
+        if late > worst {
+            set worst = late;
+        }
+        if late < early {
+            set early = late;
+        }
+    }
+    print(str(all_none));
+    print(str(worst) + " " + str(early));
+    print(rows(query(db, sql("select 1 as x"), none())));
+    match connect({OPTIONS}) {
+        case ok(b) {
+            var slowest = 0;
+            for i in 0..100 {
+                let t0 = now_ms();
+                tell(b, "quiet", str(i));
+                if heard(db, 2000) != "quiet|" + str(i) {
+                    set slowest = 9999;
+                }
+                let took = now_ms() - t0;
+                if took > slowest {
+                    set slowest = took;
+                }
+            }
+            print(str(slowest));
+            close(b);
+        }
+        case err(e) {
+            print(e);
+        }
+    }"""
+
+
+def group_listen(d):
+    t = real()
+    second = lambda src: src.replace("uses console, D {", "uses console, net, entropy, D {")  # a second connection
+    src = second(program(LISTEN, t, extra=LISTEN_EXTRA)).replace("import std.bytes;", "import std.bytes;\nimport std.text;")
+    code, out, err = run(d, src, timeout=300)
+    lines("listen/hear, order, 10,000, a long payload, kept with a statement, a transaction, one's own, a terminated connection",
+          (code, out), (0, LISTEN_OUT))
+    n = 1000 if SLOW == 1 else 20
+    src = second(program(QUIET.replace("{N}", str(n)), t, extra=LISTEN_EXTRA))
+    src = src.replace("uses console, net,", "uses console, clock, net,")
+    src = src.replace("fn main() uses console,", "fn main() uses console, clock,")
+    code, out, err = run(d, src, timeout=600)
+    ok = code == 0 and len(out) == 6 and out[2] == "true" and out[4] == ROW
+    case(f"listen/{n} waits of 200 ms each return none, and a statement then works", ok, f"{code} {out} {err[-300:]}")
+    if ok:
+        late, early = (int(x) for x in out[3].split())
+        case("listen/each within 50 ms of its limit (SC-004)", late <= 50 * SLOW and early >= -5, f"{late} ms late, {early} ms early")
+        case("listen/a notification arrives in under 50 ms (SC-002)", int(out[5]) < 50 * SLOW, f"slowest of 100: {out[5]} ms")
+        print(f"postgres: a 200 ms wait is at most {late} ms late, {-early} ms early; a notification takes at most {out[5]} ms (100 sent)")
+    stream_case(d, t)
+
+
 def signatures(d, module):
     """The signature line of each item `vo doc MODULE` prints."""
     code, out, err = vo(d, ["doc", module])
@@ -889,8 +1222,9 @@ def timing(d):
 
 
 GROUPS = {"unit": group_unit, "connect": group_connect, "auth": group_auth, "failures": group_failures,
-          "fuzz": group_fuzz, "replay": group_replay, "parity": group_parity, "docs": group_docs}
-SERVER_GROUPS = {"query": group_query, "types": group_types, "hostile": group_hostile, "tx": group_tx, "move": group_move}
+          "fuzz": group_fuzz, "replay": group_replay, "parity": group_parity, "docs": group_docs, "notify": group_notify}
+SERVER_GROUPS = {"query": group_query, "types": group_types, "hostile": group_hostile, "tx": group_tx, "move": group_move,
+                 "listen": group_listen}
 
 
 def main():
@@ -920,7 +1254,7 @@ def main():
                 fn(d)
             ran += 1
         if not server and not wanted:
-            print("postgres: skip query, types, hostile, tx, move (need a PostgreSQL server: --server)")
+            print("postgres: skip query, types, hostile, tx, move, listen (need a PostgreSQL server: --server)")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f"postgres: {ran} groups, {cases} cases, {len(failures)} failures")

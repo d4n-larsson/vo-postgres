@@ -1,5 +1,6 @@
 # postgres.client: PostgreSQL databases on a server, with the names and shapes of std.sqlite.
-# Import items one by one: `import postgres.client.NAME;`. Add the package with `vo package`.
+# Import the module, `import postgres.client;`, and write its items as `client.NAME`. Add the
+# package with `vo package`.
 # connect needs `net` with the server in its scopes (`net("db.internal:5432")`) and `entropy`; a
 # database's type names `net`, and using it needs it: code for any database is generic over its
 # effects, `fn save[D: effects](db: Database[D], ...) uses D`, as with std.sqlite.

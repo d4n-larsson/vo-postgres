@@ -6,7 +6,7 @@
 import api;
 import std.web;
 
-fn main() -> result[void] uses console, serve("8080"), api.Storage {
+fn main() -> result[void] uses console, clock, random, serve("8080"), log, api.Storage {
     print("notes on http://localhost:8080/notes (Ctrl-C stops)");
     try web.serve_app("8080", 4, api.open_notes, api.notes_app());
     print("stopped");

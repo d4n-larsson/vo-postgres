@@ -7,7 +7,7 @@ import std.crypto;
 import std.text;
 
 # The client's last message and the signature the server must answer with.
-#     new Final { message: "c=biws", server_signature: from_text("x") }.message is "c=biws"
+#     new Final { message: "c=biws", server_signature: bytes.from_text("x") }.message is "c=biws"
 export record Final {
     # The text to send: the channel binding, the nonce and the proof.
     message: str;
@@ -16,7 +16,7 @@ export record Final {
 }
 
 # The key PBKDF2-HMAC-SHA256 derives from a password, a salt and a number of rounds (32 bytes).
-#     len(pbkdf2(from_text("p"), from_text("s"), 1)) is 32
+#     len(pbkdf2(bytes.from_text("p"), bytes.from_text("s"), 1)) is 32
 export fn pbkdf2(password: bytes, salt: bytes, rounds: int) -> bytes {
     var u = crypto.hmac_sha256(password, salt + bytes.from_ints([0, 0, 0, 1]));
     let acc = bytes.to_ints(u);
@@ -100,7 +100,7 @@ export fn client_final(password: str, bare: str, server_first: str) -> result[Fi
 }
 
 # Whether the server's last message carries the signature a server that knows the password gives.
-#     verify("e=invalid-proof", from_text("x")) is false
+#     verify("e=invalid-proof", bytes.from_text("x")) is false
 export fn verify(server_final: str, expected: bytes) -> bool {
     if not text.starts_with(server_final, "v=") {
         return false;

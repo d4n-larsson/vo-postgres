@@ -286,11 +286,11 @@ TYPES = """    print(rows(query(db, sql("select 1::smallint as a, 2::integer as 
     print(rows(query(db, sql("select 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid as a, '{\\"k\\": [1, 2]}'::jsonb as b, array[1, 2, 3] as c, '1 day 02:00:00'::interval as d"), none())));
     print(rows(query(db, sql("select null as a, null::int as b, null::text as c"), none())));
     print(rows(query(db, sql("select ?::bigint as a, ?::double precision as b, ?::text as c, ?::bytea as d, ?::int as e, ?::boolean as f, ?::numeric as g"),
-        [Value.integer(-42), Value.real(2.5), Value.text("téxt"), Value.blob(from_ints([0, 255, 39, 92])), Value.null, Value.integer(1), Value.text("1.10")])));
+        [Value.integer(-42), Value.real(2.5), Value.text("téxt"), Value.blob(bytes.from_ints([0, 255, 39, 92])), Value.null, Value.integer(1), Value.text("1.10")])));
     print(rows(query(db, sql("select ?::timestamptz as a, ?::int as b"), [Value.text("2026-11-23T10:00:00.500Z"), Value.text("12")])));
     print(rows(query(db, sql("select ?::int as a"), [Value.text("abc")])));
     print(rows(query(db, sql("select ?::text as a"), [Value.text("a" + chr(0) + "b")])));
-    match query(db, sql("select '2026-11-23 10:00:00.123456+00'::timestamptz as a, '1970-01-02'::date as b, now_ms() as c, 1.5::double precision as d"), none()) {
+    match query(db, sql("select '2026-11-23 10:00:00.123456+00'::timestamptz as a, '1970-01-02'::date as b, now() as c, 1.5::double precision as d"), none()) {
         case ok(rs) {
             print(str(time_column(rs[0], "a") == ok(1795428000123)) + " " + str(time_column(rs[0], "b") == ok(86400000)));
             match time_column(rs[0], "c") {
@@ -772,8 +772,8 @@ def allowed(line, function):
 
 
 def without_effects(line):
-    """The line without its `uses` clause and effect arguments."""
-    line = re.sub(r"\[uses [^\]]*\]", "", line)
+    """The line without its `uses` clause and effect arguments, the module written as the package's."""
+    line = re.sub(r"\[uses [^\]]*\]", "", line).replace("sqlite.", "client.")
     return re.sub(r" uses [^{]*\{$", " {", line)
 
 
@@ -810,8 +810,9 @@ def group_move(d):
     if not sqlite_dir:
         print("postgres: skip the comparison with the SQLite form (VOLANG names no volang checkout)")
     for name in ("main.vo", "api.vo", "notes.vo") if sqlite_dir else ():
-        a = open(os.path.join(sqlite_dir, name)).read().splitlines()
-        b = open(os.path.join(pg_dir, name)).read().splitlines()
+        # (a `uses` clause the formatter moved to a line of its own belongs to the line before)
+        a = re.sub(r"\n    (?=uses )", " ", open(os.path.join(sqlite_dir, name)).read()).splitlines()
+        b = re.sub(r"\n    (?=uses )", " ", open(os.path.join(pg_dir, name)).read()).splitlines()
         fa, fb = functions(a), functions(b)
         bad = []
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():

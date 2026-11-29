@@ -7,7 +7,7 @@ import std.tcp;
 import std.text;
 
 # One message from the server: its type byte and its body.
-#     new Message { kind: 90, body: from_ints([73]) }.kind is 90
+#     new Message { kind: 90, body: bytes.from_ints([73]) }.kind is 90
 export record Message {
     # The type byte ('Z' is 90).
     kind: int;
@@ -88,7 +88,7 @@ fn secure(c: tcp.Conn[uses net], host: str, ms: int) -> result[void] uses net {
 }
 
 # Sends data within ms.
-#     deliver(new Conn { id: 0, peer: "" }, from_ints([1]), 1000) == err("connection: the connection is closed") is true
+#     deliver(new Conn { id: 0, peer: "" }, bytes.from_ints([1]), 1000) == err("connection: the connection is closed") is true
 export fn deliver[E: effects](c: tcp.Conn[uses E], data: bytes, ms: int) -> result[void] uses E {
     return map_err(tcp.write_all(c, data, ms), failed);
 }

@@ -8,7 +8,7 @@ import std.bytes;
 import std.tcp;
 
 # Where signing in stands, and what it needs next.
-#     new SignIn { stage: 0, password: "", bare: "n=,r=x", expected: from_ints(new list[int]) }.stage is 0
+#     new SignIn { stage: 0, password: "", bare: "n=,r=x", expected: bytes.from_ints(new list[int]) }.stage is 0
 export record SignIn {
     # 0 nothing asked yet, 1 first message sent, 2 proof sent, 3 the server proved itself, 4 signed in.
     stage: int;
@@ -65,7 +65,7 @@ fn offers_scram(body: bytes) -> result[bool] {
 
 # What to send in answer to one authentication message (empty: nothing), moving s on; err when the
 # server asks for something else or does not prove that it knows the password.
-#     answer(new SignIn { stage: 0, password: "", bare: "n=,r=x", expected: from_ints(new list[int]) }, from_ints([0, 0, 0, 5, 1, 2, 3, 4])) == err("auth: the server asked for an MD5 password; only SCRAM-SHA-256 is supported") is true
+#     answer(new SignIn { stage: 0, password: "", bare: "n=,r=x", expected: bytes.from_ints(new list[int]) }, bytes.from_ints([0, 0, 0, 5, 1, 2, 3, 4])) == err("auth: the server asked for an MD5 password; only SCRAM-SHA-256 is supported") is true
 export fn answer(s: SignIn, body: bytes) -> result[bytes] {
     let kind = try wire.auth_kind(body);
     if kind == 0 {

@@ -637,3 +637,18 @@ export fn query_as[T: json, E: effects](
     }
     return ok(found);
 }
+
+# A list of integers as one parameter, for an array column or `where id = any(?)`. The server takes it
+# for the array type the statement implies; where it implies none, write `?::bigint[]`.
+#     int_list([1, 2, 3]) == Value.text("{1,2,3}") is true
+export fn int_list(items: list[int]) -> Value {
+    return Value.text("{" + join(map(items, fn(n) => str(n)), ",") + "}");
+}
+
+# A list of texts as one parameter, for an array column or `where name = any(?)`: each text is quoted,
+# so a comma, a quote, a brace or the word NULL in one stays part of it. Where the statement implies
+# no array type, write `?::text[]`.
+#     text_list(["a,b", "c"]) == Value.text("{\"a,b\",\"c\"}") is true
+export fn text_list(items: list[str]) -> Value {
+    return Value.text(values.array_of(items));
+}

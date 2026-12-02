@@ -111,9 +111,11 @@ A version is a tag `vMAJOR.MINOR.PATCH`. The package is the folder `src/`. The t
 than that and has its files at the top: pin it without `#src`. The package imports only `std`, so it
 has no `vo.packages`.
 
-- **Not released yet**: `query_as` and `row_as` give rows as records, a field per column, as in
-  `std.sqlite`: `let found: list[Invite] = try query_as(db, sql("select ..."), [])`. A `bool` field
-  takes a boolean column, an `option.Option[V]` field one that can be NULL. Needs a vo after 0.11.0
-  (`std.json`'s `from_row`); not yet run against a real server.
+- **Not released yet** (needs a vo after 0.11.0, for `std.json`'s `from_row`):
+  - `query_as` and `row_as` give rows as records, a field per column, as in `std.sqlite`:
+    `let found: list[Invite] = try query_as(db, sql("select ..."), [])`. A `bool` field takes a
+    boolean column, an `option.Option[V]` field one that can be NULL.
+  - `int_list` and `text_list` make one parameter of a list, for an array column or
+    `where id = any(?)`.
 - **0.3.0**: `wait_notification` and `Notification` (LISTEN/NOTIFY). `Database` has a new field: a
   program that builds one with `new` adds `waiting: new list[Notification]`.

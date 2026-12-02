@@ -125,6 +125,17 @@ fn time_part(s: str) -> result[int] {
     return ok(ms + offset);
 }
 
+# Texts as the text the server reads an array from: each in quotes, with `\` before a quote or a
+# backslash in it.
+#     array_of(["a,b", "say \"hi\""]) is "{\"a,b\",\"say \\\"hi\\\"\"}"
+export fn array_of(items: list[str]) -> str {
+    let quoted = map(
+        items,
+        fn(t) => "\"" + text.replace(text.replace(t, "\\", "\\\\"), "\"", "\\\"") + "\""
+    );
+    return "{" + join(quoted, ",") + "}";
+}
+
 # Milliseconds since 1970 UTC for the text of a date (`2026-11-23`, its midnight UTC), a timestamp
 # (`2026-11-23 10:00:00.123456`, taken as UTC) or a timestamp with time zone (`... 10:00:00+00`).
 # Microseconds beyond the millisecond are dropped. err for anything else (`infinity`, dates BC).

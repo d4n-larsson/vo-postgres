@@ -3,7 +3,7 @@
 
   postgres.py                 the groups that need no database (part of `make test`):
                               unit, connect, auth, failures, fuzz, replay, parity, docs, notify
-  postgres.py --server        also query, types, tx, hostile, move, listen against a real PostgreSQL:
+  postgres.py --server        also query, types, tx, hostile, move, listen, records against a real PostgreSQL:
                               VO_PG_TEST=host:port:database:user:password
                               (default 127.0.0.1:54329:vo:vo:secret, `docker run -d -e POSTGRES_PASSWORD=secret
                               -e POSTGRES_USER=vo -e POSTGRES_DB=vo -p 127.0.0.1:54329:5432 postgres:17`)
@@ -40,7 +40,7 @@ failures = []
 cases = 0
 
 ITEMS = ["Changes", "Database", "Notification", "Options", "Row", "Statement", "Value", "bytes_column", "close", "connect",
-         "exec", "float_column", "int_column", "is_null", "parse_sql", "query", "query_as", "row_as", "sql", "text_column", "time_column",
+         "exec", "float_column", "int_column", "int_list", "is_null", "parse_sql", "query", "query_as", "row_as", "sql", "text_column", "text_list", "time_column",
          "transaction", "value_column", "wait_notification"]
 PRELUDE = "".join(f"import postgres.client.{n};\n" for n in ITEMS) + """import std.bytes;
 
@@ -335,6 +335,72 @@ def group_types(d):
     t = real()
     code, out, err = run(d, program(TYPES, t))
     lines("types/every kind in and out", (code, out), (0, TYPES_OUT))
+
+
+# ---------------------------------------------------------------- rows as records, lists as parameters (a real server)
+
+RECORDS_EXTRA = """import std.option;
+
+record Note {
+    id: int;
+    body: str;
+    done: option.Option[bool];
+    score: float;
+    data: bytes;
+}
+"""
+
+RECORDS = """    print(did(exec(db, sql("drop table if exists vo_recs"), none())));
+    print(did(exec(db, sql("create table vo_recs (id serial primary key, body text not null, done boolean, score double precision not null, data bytea not null, tags text[] not null)"), none())));
+    print(did(exec(db, sql("insert into vo_recs (body, done, score, data, tags) values (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)"),
+        [Value.text("one"), Value.integer(1), Value.real(1.5), Value.blob(bytes.from_ints([0, 255])), text_list(["a,b", "say \\"hi\\"", "NULL", "back\\\\slash", "{x}", ""]),
+            Value.text("two"), Value.null, Value.integer(2), Value.blob(bytes.from_ints(new list[int])), text_list(new list[str])])));
+    let found: result[list[Note]] = query_as(db, sql("select id, body, done, score, data from vo_recs order by id"), none());
+    match found {
+        case ok(notes) {
+            for n in notes {
+                print(str(n.id) + " " + n.body + " " + str(option.is_some(n.done)) + " " + str(n.done == option.Option.some(true)) + " " + str(n.score) + " " + bytes.to_hex(n.data));
+            }
+        }
+        case err(e) {
+            print(e);
+        }
+    }
+    let bad: result[list[Note]] = query_as(db, sql("select id, body, 5 as extra, 'x' as score from vo_recs where id = 1"), none());
+    match bad {
+        case ok(_) {
+            print("no problem?");
+        }
+        case err(e) {
+            print(e);
+        }
+    }
+    print(rows(query(db, sql("select id from vo_recs where id = any(?) order by id"), [int_list([2, 1, 7])])));
+    print(rows(query(db, sql("select body from vo_recs where body = any(?)"), [text_list(["two", "x"])])));
+    print(rows(query(db, sql("select tags[1] as a, tags[2] as b, tags[3] is null as c, tags[4] as d, tags[5] as e, tags[6] as f, cardinality(tags) as n from vo_recs order by id"), none())));
+    print(rows(query(db, sql("select cardinality(?::int[]) as n"), [int_list(new list[int])])));
+"""
+
+RECORDS_OUT = [
+    "connected",
+    "changed 0 last_id 0",
+    "changed 0 last_id 0",
+    "changed 2 last_id 0",
+    "1 one true true 1.5 00ff",
+    "2 two false false 2.0 ",
+    "extra: unknown field; score: expected number, got string; done: missing; data: missing",
+    "2 rows: id=integer 1 | id=integer 2",
+    "1 rows: body=text two",
+    '2 rows: a=text a,b, b=text say "hi", c=integer 0, d=text back\\slash, e=text {x}, f=text , n=integer 6 | '
+    "a=null, b=null, c=integer 1, d=null, e=null, f=null, n=integer 0",
+    "1 rows: n=integer 0",
+]
+
+
+def group_records(d):
+    t = real()
+    code, out, err = run(d, program(RECORDS, t, extra=RECORDS_EXTRA))
+    lines("records/rows as records, lists as parameters", (code, out), (0, RECORDS_OUT))
 
 
 # ---------------------------------------------------------------- hostile parameters (a real server)
@@ -1224,7 +1290,7 @@ def timing(d):
 GROUPS = {"unit": group_unit, "connect": group_connect, "auth": group_auth, "failures": group_failures,
           "fuzz": group_fuzz, "replay": group_replay, "parity": group_parity, "docs": group_docs, "notify": group_notify}
 SERVER_GROUPS = {"query": group_query, "types": group_types, "hostile": group_hostile, "tx": group_tx, "move": group_move,
-                 "listen": group_listen}
+                 "listen": group_listen, "records": group_records}
 
 
 def main():
@@ -1254,7 +1320,7 @@ def main():
                 fn(d)
             ran += 1
         if not server and not wanted:
-            print("postgres: skip query, types, hostile, tx, move, listen (need a PostgreSQL server: --server)")
+            print("postgres: skip query, types, hostile, tx, move, listen, records (need a PostgreSQL server: --server)")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f"postgres: {ran} groups, {cases} cases, {len(failures)} failures")

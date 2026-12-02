@@ -111,7 +111,7 @@ A version is a tag `vMAJOR.MINOR.PATCH`. The package is the folder `src/`. The t
 than that and has its files at the top: pin it without `#src`. The package imports only `std`, so it
 has no `vo.packages`.
 
-- **Not released yet** (needs a vo after 0.11.0, for `std.json`'s `from_row`):
+- **0.4.0** (needs vo 0.12.0, for `std.json`'s `from_row`):
   - `query_as` and `row_as` give rows as records, a field per column, as in `std.sqlite`:
     `let found: list[Invite] = try query_as(db, sql("select ..."), [])`. A `bool` field takes a
     boolean column, an `option.Option[V]` field one that can be NULL.

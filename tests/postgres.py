@@ -40,7 +40,7 @@ failures = []
 cases = 0
 
 ITEMS = ["Changes", "Database", "Notification", "Options", "Row", "Statement", "Value", "bytes_column", "close", "connect",
-         "exec", "float_column", "int_column", "is_null", "parse_sql", "query", "sql", "text_column", "time_column",
+         "exec", "float_column", "int_column", "is_null", "parse_sql", "query", "query_as", "row_as", "sql", "text_column", "time_column",
          "transaction", "value_column", "wait_notification"]
 PRELUDE = "".join(f"import postgres.client.{n};\n" for n in ITEMS) + """import std.bytes;
 
@@ -676,7 +676,7 @@ test "a query against the test server" uses net("127.0.0.1:{q.port}"), entropy {
 
 # ---------------------------------------------------------------- parity with std.sqlite (SC-003), docs
 
-SHARED = ["Statement", "Value", "Row", "Changes", "sql", "parse_sql", "exec", "query", "transaction", "value_column", "int_column",
+SHARED = ["Statement", "Value", "Row", "Changes", "sql", "parse_sql", "exec", "query", "query_as", "row_as", "transaction", "value_column", "int_column",
           "float_column", "text_column", "bytes_column", "is_null"]
 
 

@@ -16,6 +16,7 @@ import postgres.values;
 import postgres.wire;
 import std.bytes;
 import std.crypto;
+import std.json;
 import std.option;
 import std.tcp;
 
@@ -589,4 +590,50 @@ export fn time_column(row: Row, column: str) -> result[int] {
             return err(column + " is " + kind_name(v) + ", not a date or time");
         }
     }
+}
+
+# The record of type T a row describes, a field per column of its name: an integer for an `int`
+# (boolean, or 0 or 1, for a `bool`), a real or integer for a `float`, text for a `str`, bytea for
+# `bytes`; a column that can be NULL is an `option.Option[V]` field (none for NULL). Types the server
+# gives as text (numeric, timestamps, uuid) are `str` fields: cast them in the statement, or read
+# them with time_column. A column without a field, a field without a column (and no @default) and a
+# value of another type are each a problem; err lists them all, as json.from_json does.
+#     row_as(new Row { columns: ["changed", "last_id"], values: [Value.integer(1), Value.integer(2)] }) == ok(new Changes { changed: 1, last_id: 2 }) is true
+export fn row_as[T: json](row: Row) -> result[T] {
+    var fields = new map[str, json.Json];
+    for i, name in row.columns {
+        match row.values[i] {
+            case integer(n) {
+                set fields[name] = json.Json.integer(n);
+            }
+            case real(x) {
+                set fields[name] = json.Json.number(x);
+            }
+            case text(t) {
+                set fields[name] = json.Json.text(t);
+            }
+            case blob(b) {
+                set fields[name] = json.Json.text(bytes.to_base64(b));
+            }
+            case null {
+                set fields[name] = json.Json.null;
+            }
+        }
+    }
+    return json.from_row(json.Json.object(fields));
+}
+
+# Runs a statement as query does and gives each row as a record of type T (as row_as):
+# `let found: list[Note] = try query_as(db, sql("select id, body from notes"), [])`.
+#     query_as(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, sql("select 1 as changed, 2 as last_id"), new list[Value]) == ok(new list[Changes]) is false
+export fn query_as[T: json, E: effects](
+    db: Database[uses E],
+    st: Statement,
+    params: list[Value]
+) -> result[list[T]] uses E {
+    var found = new list[T];
+    for row in try query(db, st, params) {
+        push(found, try row_as(row));
+    }
+    return ok(found);
 }

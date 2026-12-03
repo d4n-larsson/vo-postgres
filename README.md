@@ -2,7 +2,7 @@
 
 A PostgreSQL client for [vo](https://github.com/d4n-larsson/volang), written in vo on `std.tcp` and
 `std.crypto`. It has the names and shapes of `std.sqlite` (`sql`, `exec`, `query`, `transaction`, the
-column readers), TLS with a verified server by default, and SCRAM-SHA-256 sign-in.
+column readers), `atomically` for a transaction whose function gives nothing back, TLS with a verified server by default, and SCRAM-SHA-256 sign-in.
 
 ## Add it
 
@@ -111,6 +111,8 @@ A version is a tag `vMAJOR.MINOR.PATCH`. The package is the folder `src/`. The t
 than that and has its files at the top: pin it without `#src`. The package imports only `std`, so it
 has no `vo.packages`.
 
+- **0.5.0** (needs vo 0.12.0): `atomically(db, f)` is `transaction` for an `f` that returns
+  `result[void]`, which vo 0.13.0 refuses as `transaction`'s `T` (E0301).
 - **0.4.0** (needs vo 0.12.0, for `std.json`'s `from_row`):
   - `query_as` and `row_as` give rows as records, a field per column, as in `std.sqlite`:
     `let found: list[Invite] = try query_as(db, sql("select ..."), [])`. A `bool` field takes a

@@ -39,7 +39,7 @@ MODULES = ["statement", "wire", "values", "scram", "link", "signin", "exchange",
 failures = []
 cases = 0
 
-ITEMS = ["Changes", "Database", "Notification", "Options", "Row", "Statement", "Value", "bytes_column", "close", "connect",
+ITEMS = ["Changes", "Database", "Notification", "Options", "Row", "Statement", "Value", "atomically", "bytes_column", "close", "connect",
          "exec", "float_column", "int_column", "int_list", "is_null", "parse_sql", "query", "query_as", "row_as", "sql", "text_column", "text_list", "time_column",
          "transaction", "value_column", "wait_notification"]
 PRELUDE = "".join(f"import postgres.client.{n};\n" for n in ITEMS) + """import std.bytes;
@@ -473,6 +473,17 @@ fn shown_int(r: result[int]) -> str {
     }
 }
 
+fn shown_void(r: result[void]) -> str {
+    match r {
+        case ok() {
+            return "ok";
+        }
+        case err(e) {
+            return e;
+        }
+    }
+}
+
 fn stock[D: effects](db: Database[D]) -> str uses D {
     return rows(query(db, sql("select place, n from vo_stock order by place"), none()));
 }
@@ -497,6 +508,16 @@ TX = """    print(did(exec(db, sql("drop table if exists vo_stock"), none())));
                 return ok(2);
             })));
             print("after a failed statement: " + stock(other));
+            print(shown_void(atomically(db, fn() {
+                let _ = try both(db, false);
+                return ok();
+            })));
+            print(shown_void(atomically(db, fn() {
+                let _ = try both(db, true);
+                return ok();
+            })));
+            print(shown_void(atomically(db, fn() => atomically(db, fn() => ok()))));
+            print("after atomically: " + stock(other));
             print(did(exec(db, sql("update vo_stock set n = 9 where place = 'a'"), none())));
             close(other);
         }
@@ -518,6 +539,10 @@ TX_OUT = [
     "error: 25P02 current transaction is aborted, commands ignored until end of transaction block",
     "error: a statement in the transaction failed",
     "after a failed statement: 2 rows: place=text a, n=integer 4 | place=text b, n=integer 6",
+    "ok",
+    "out of stock",
+    "error: a transaction is already open",
+    "after atomically: 2 rows: place=text a, n=integer 3 | place=text b, n=integer 7",
     "changed 1 last_id 0",
     "changed 0 last_id 0",
 ]
@@ -537,7 +562,7 @@ def group_tx(d):
     t = real()
     src = program(TX, t, extra=TX_EXTRA).replace("uses console, D {", "uses console, net, entropy, D {")  # a second connection
     code, out, err = run(d, src)
-    lines("tx/commit, rollback, nesting, a failed statement", (code, out), (0, TX_OUT))
+    lines("tx/commit, rollback, nesting, a failed statement, and atomically for an f that gives nothing back", (code, out), (0, TX_OUT))
     code, out, err = run(d, program(TX_STOP, t))
     case("tx/a runtime error midway stops the program", code == 70 and "R0003" in err and out[-1] == "changed 0 last_id 0",
          f"{code} {out} {err[:200]}")

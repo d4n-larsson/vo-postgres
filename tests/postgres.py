@@ -1459,10 +1459,12 @@ def group_migrations(d):
 # ---------------------------------------------------------------- kvitter's files (SC-001, SC-002 of vo's spec 074)
 
 def group_kvitter(d):
-    """kvitter's 31 files: applied by migrate and by its migrate.sh loop (psql) to two databases of a
-    throwaway postgres:17.12 container give the same schema dump; the second, taken over at 31, then
-    applies nothing, and a 32nd file once. Needs docker and KVITTER (a kvitter checkout)."""
-    src = os.path.join(os.environ.get("KVITTER", os.path.expanduser("~/dev/priv/kvitter")), "db", "migrations")
+    """kvitter's files, as its move from db/migrate.sh went: the first 31 applied by the script's loop
+    (psql) to one database of a throwaway postgres:17.12 container, taken over at 31, then migrate
+    applies the rest (0032 drops the script's table), and all of them by migrate to another give the
+    same schema dump; then nothing, and one more file once. Needs docker and KVITTER (a kvitter
+    checkout)."""
+    src = os.path.join(os.environ.get("KVITTER", os.path.expanduser("~/dev/priv/kvitter")), "src", "migrations", "kvitter")
     if not shutil.which("docker") or not os.path.isdir(src):
         print("postgres: skip kvitter (needs docker and a kvitter checkout: KVITTER)")
         return
@@ -1487,23 +1489,27 @@ def group_kvitter(d):
         subprocess.run(["docker", "exec", name, "mkdir", "-p", "/migrations"], check=True)
         subprocess.run(["docker", "cp", src + "/.", f"{name}:/migrations/"], check=True, capture_output=True)
         loop = ("psql -q -c 'create table schema_migrations (name text primary key, applied_at timestamptz not null default now())' && "
-                "for f in /migrations/*.sql; do n=$(basename $f); echo \"insert into schema_migrations (name) values ('$n')\" | "
+                "for f in $(ls /migrations/*.sql | head -31); do n=$(basename $f); echo \"insert into schema_migrations (name) values ('$n')\" | "
                 "psql -q -1 -v ON_ERROR_STOP=1 -f $f -f - || exit 1; done")
         r = psql("k2", "sh", "-c", loop)
-        case("kvitter/migrate.sh's loop applies the files", r.returncode == 0, r.stderr[-300:])
+        case("kvitter/migrate.sh's loop applies the first 31 files", r.returncode == 0, r.stderr[-300:])
         files = {f: open(os.path.join(src, f)).read() for f in sorted(os.listdir(src)) if f.endswith(".sql")}
+        script = dict(list(files.items())[:31])
+        mig_program(d, Target("127.0.0.1", port, "k2", "vo", "secret"), "kvitter", script, "k2.vo")
+        lines("kvitter/taken over at 31", mig(d, "k2.vo", "take"), "ok")
         for db in ("k1", "k2"):
             mig_program(d, Target("127.0.0.1", port, db, "vo", "secret"), "kvitter", files, db + ".vo")
+        lines("kvitter/then the files after 31", mig(d, "k2.vo", "migrate"), "ok [" + ", ".join(list(files)[31:]) + "]")
         out = mig(d, "k1.vo", "migrate")
         case(f"kvitter/migrate applies the {len(files)} files", out == "ok [" + ", ".join(files) + "]", out[:300])
-        dumps = [psql(db, "pg_dump", "--schema-only", "-T", "vo_migrations", "-T", "schema_migrations").stdout for db in ("k1", "k2")]
+        dumps = [psql(db, "pg_dump", "--schema-only", "-T", "vo_migrations").stdout for db in ("k1", "k2")]
         dumps = ["\n".join(x for x in dump.splitlines() if not x.startswith(("\\restrict", "\\unrestrict"))) for dump in dumps]
         case("kvitter/the same schema dump (SC-001)", dumps[0] == dumps[1] and len(dumps[0]) > 1000, "the dumps differ")
-        lines("kvitter/taken over at 31", mig(d, "k2.vo", "take"), "ok")
         lines("kvitter/then nothing (SC-002)", mig(d, "k2.vo", "migrate"), "ok []")
-        files["0032_more.sql"] = "create table more_things (x int);\n"
+        more = f"{len(files) + 1:04d}_more.sql"
+        files[more] = "create table more_things (x int);\n"
         mig_program(d, Target("127.0.0.1", port, "k2", "vo", "secret"), "kvitter", files, "k2.vo")
-        lines("kvitter/a 32nd file once", mig(d, "k2.vo", "migrate"), "ok [0032_more.sql]")
+        lines("kvitter/one more file once", mig(d, "k2.vo", "migrate"), f"ok [{more}]")
         lines("kvitter/and not again", mig(d, "k2.vo", "migrate"), "ok []")
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)

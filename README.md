@@ -129,12 +129,13 @@ changes nothing; `take_over(db, set, n)` notes files 1 to `n` as applied without
 A database whose tables a script made (kvitter's `db/migrate.sh`): move the files to
 `migrations/kvitter/` beside the entry file, unchanged, and call `take_over(db, migrations.named("kvitter"), 31)`
 once (a command of the program's own); from then on `migrate` applies the files after 31. The script's
-`schema_migrations` is not touched.
+`schema_migrations` is not touched: kvitter's `kvitter migrate` (`store.migrate`) takes over a
+database that still has it, at its row count, and its file 0032 drops it.
 
 The `migrations` group (`--server`) covers the four functions and 8 processes migrating at once; the
-`kvitter` group applies kvitter's files with `migrate` and with its script to two databases of a
-throwaway `postgres:17.12` container and compares their schema dumps (needs docker and `KVITTER`, a
-kvitter checkout).
+`kvitter` group replays kvitter's move on a throwaway `postgres:17.12` container: its first 31 files
+by its old script, taken over at 31, then `migrate`, against all of them by `migrate` on a second
+database, and compares their schema dumps (needs docker and `KVITTER`, a kvitter checkout).
 
 ## Releases
 

@@ -177,6 +177,14 @@ export fn statement(text_value: str, params: list[Field]) -> bytes {
     return message(80, parse) + message(66, bind) + message(68, [80, 0]) + message(69, execute) + message(83, new list[int]);
 }
 
+# A simple query: the statements of text_value run in turn, with no parameters (a migration file).
+#     simple_query("select 1")[0] is 81
+export fn simple_query(text_value: str) -> bytes {
+    var body = new list[int];
+    put_cstr(body, text_value);
+    return message(81, body);
+}
+
 # The goodbye message.
 #     terminate() == bytes.from_ints([88, 0, 0, 0, 4]) is true
 export fn terminate() -> bytes {

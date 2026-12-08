@@ -7,7 +7,8 @@
                               VO_PG_TEST=host:port:database:user:password
                               (default 127.0.0.1:54329:vo:vo:secret, `docker run -d -e POSTGRES_PASSWORD=secret
                               -e POSTGRES_USER=vo -e POSTGRES_DB=vo -p 127.0.0.1:54329:5432 postgres:17`)
-  postgres.py --group NAME    one group
+  postgres.py --group NAME    one group (kvitter: kvitter's migrations on a throwaway postgres:17.12 container,
+                              needs docker and KVITTER, a kvitter checkout)
   postgres.py --full          fuzz with 10,000 seeds instead of 300 (SC-006)
   postgres.py --server --time SC-007: connect, 100,000 rows read, 10,000 rows inserted (timing)
 
@@ -40,7 +41,7 @@ failures = []
 cases = 0
 
 ITEMS = ["Changes", "Database", "Notification", "Options", "Row", "Statement", "Value", "atomically", "bytes_column", "close", "connect",
-         "exec", "float_column", "int_column", "int_list", "is_null", "parse_sql", "query", "query_as", "row_as", "sql", "text_column", "text_list", "time_column",
+         "exec", "float_column", "int_column", "int_list", "is_null", "migrate", "migrate_to", "migration_status", "parse_sql", "query", "query_as", "row_as", "sql", "take_over", "text_column", "text_list", "time_column",
          "transaction", "value_column", "wait_notification"]
 PRELUDE = "".join(f"import postgres.client.{n};\n" for n in ITEMS) + """import std.bytes;
 
@@ -1172,7 +1173,7 @@ def group_docs(d):
         body = "".join(f"    {st};\n" for st in parts[:-1])
         grant = " uses net, entropy" if name == "connect" else ""  # (it fails before connecting)
         tests.append(f'test "example of {name}"{grant} {{\n{body}    expect_eq({expr}, {value});\n}}\n')
-    imports = "".join(f"import postgres.client.{n};\n" for n in ITEMS) + "import std.tcp.Conn;\n"
+    imports = "".join(f"import postgres.client.{n};\n" for n in ITEMS) + "import std.tcp.Conn;\nimport std.migrations;\n"
     with open(os.path.join(d, "examples.vo"), "w") as f:
         f.write(text_migrate(imports + "\nfn main() {\n}\n\n" + "\n".join(tests))[0])
     code, out, err = vo(d, ["test", "examples.vo"])
@@ -1312,10 +1313,207 @@ def timing(d):
     return 0 if connect < 1000 and insert < 5000 and read < 3000 else 1
 
 
+
+# ---------------------------------------------------------------- migrations (spec 074 of vo): a real server
+
+MIG = """import postgres.client;
+import std.migrations;
+
+fn show(r: result[list[str]]) uses console {
+    match r {
+        case ok(names) {
+            print("ok [" + join(names, ", ") + "]");
+        }
+        case err(e) {
+            print("err " + e);
+        }
+    }
+}
+
+fn did(r: result[client.Changes]) uses console {
+    match r {
+        case ok(_) {
+            print("ok");
+        }
+        case err(e) {
+            print("err " + e);
+        }
+    }
+}
+
+fn main() uses console, net("{HOST}:{P}"), entropy {
+    let a = args();
+    match client.connect(new client.Options { host: "{HOST}", port: {P}, database: "{DB}", user: "{USER}", password: "{PW}", plain_text: true, connect_ms: 10000, statement_ms: 70000 }) {
+        case ok(db) {
+            let s = migrations.named("{SET}");
+            if a[0] == "reset" {
+                did(client.exec(db, client.sql("drop schema public cascade"), new list[client.Value]));
+                did(client.exec(db, client.sql("create schema public"), new list[client.Value]));
+            } else if a[0] == "status" {
+                show(client.migration_status(db, s));
+            } else if a[0] == "to" {
+                show(client.migrate_to(db, s, 1));
+            } else if a[0] == "take" {
+                match client.take_over(db, s, len(s.files)) {
+                    case ok() {
+                        print("ok");
+                    }
+                    case err(e) {
+                        print("err " + e);
+                    }
+                }
+            } else {
+                show(client.migrate(db, s));
+            }
+            client.close(db);
+        }
+        case err(e) {
+            print(e);
+        }
+    }
+}
+"""
+
+MIG_FILES = {
+    "0001_notes.sql": "create table notes (id bigserial primary key, body text not null);\n"
+                      "create function notes_notify() returns trigger language plpgsql as $$\nbegin\n"
+                      "    perform pg_notify('notes', new.id::text);\n    return new;\nend;\n$$;\n"
+                      "create trigger notes_after after insert on notes for each row execute function notes_notify();\n",
+    "0002_tags.sql": "alter table notes add column tag text;\ncreate index notes_tag on notes (tag);\n",
+}
+
+
+def mig_program(d, t, set_name, files, name="m.vo"):
+    os.makedirs(os.path.join(d, "migrations", set_name), exist_ok=True)
+    for f in os.listdir(os.path.join(d, "migrations", set_name)):
+        os.remove(os.path.join(d, "migrations", set_name, f))
+    for n, text_value in files.items():
+        with open(os.path.join(d, "migrations", set_name, n), "w") as f:
+            f.write(text_value)
+    src = MIG.replace("{HOST}", t.host).replace("{P}", str(t.port)).replace("{DB}", t.db).replace("{USER}", t.user)
+    with open(os.path.join(d, name), "w") as f:
+        f.write(src.replace("{PW}", t.password).replace("{SET}", set_name))
+    return name
+
+
+def mig(d, name, *words):
+    code, out, err = vo(d, ["run", "--timeout", "0", name, "--"] + list(words))
+    return out[-1] if out else err[-300:]
+
+
+def group_migrations(d):
+    t = real()
+    m = mig_program(d, t, "store", MIG_FILES)
+    mig(d, m, "reset")
+    lines("migrations/status before", mig(d, m, "status"), "ok [0001_notes.sql, 0002_tags.sql]")
+    lines("migrations/migrate_to 1", mig(d, m, "to"), "ok [0001_notes.sql]")
+    lines("migrations/the rest", mig(d, m, "migrate"), "ok [0002_tags.sql]")
+    lines("migrations/none left", mig(d, m, "migrate"), "ok []")
+    lines("migrations/status after", mig(d, m, "status"), "ok []")
+    lines("migrations/takeover refused", mig(d, m, "take"), "err refused: store already has applied migrations")
+    mig_program(d, t, "store", dict(MIG_FILES, **{"0002_tags.sql": MIG_FILES["0002_tags.sql"] + "-- edited\n"}))
+    lines("migrations/changed", mig(d, m, "migrate"), "err changed: 0002_tags.sql was edited after it was applied")
+    mig_program(d, t, "store", {"0001_notes.sql": MIG_FILES["0001_notes.sql"]})
+    lines("migrations/newer", mig(d, m, "migrate"), "err newer: the database has 0002_tags.sql, which this program does not")
+    bad = dict(MIG_FILES, **{"0003_bad.sql": "create table a3 (x int);\n\n-- next\ncreat table b3 (y int);\n"})
+    mig_program(d, t, "store", bad)
+    lines("migrations/a failing file names its line", mig(d, m, "migrate"),
+          'err failed: 0003_bad.sql line 4: error: 42601 syntax error at or near "creat"')
+    mig_program(d, t, "store", dict(MIG_FILES, **{"0003_bad.sql": "create table a3 (x int);\ninsert into notes (body) values (null);\n"}))
+    out = mig(d, m, "migrate")
+    case("migrations/a statement failing as it runs", out.startswith("err failed: 0003_bad.sql constraint: 23502"), out)
+    mig_program(d, t, "store", MIG_FILES)
+    lines("migrations/nothing of the failed file stayed", mig(d, m, "status"), "ok []")
+    # takeover of tables made another way
+    mig(d, m, "reset")
+    mig_program(d, t, "store", {"0001_notes.sql": "create table notes (id bigserial primary key, body text not null);\n"})
+    with open(os.path.join(d, "mk.vo"), "w") as f:
+        f.write(open(os.path.join(d, m)).read().replace('show(client.migrate(db, s));',
+                'did(client.exec(db, client.sql("create table notes (id bigserial primary key, body text not null)"), new list[client.Value]));'))
+    vo(d, ["run", "mk.vo", "--", "make"])
+    lines("migrations/takeover", mig(d, m, "take"), "ok")
+    lines("migrations/then nothing", mig(d, m, "migrate"), "ok []")
+    # SC-003: 8 processes at once, each file once
+    files = {f"{i:04d}_t{i}.sql": f"create table t{i} (x int);\ninsert into t{i} values ({i});\n" for i in range(1, 7)}
+    mig_program(d, t, "many", files, "many.vo")
+    reps = int(os.environ.get("VO_PG_REPS", "10"))
+    bad_runs = 0
+    for _ in range(reps):
+        mig(d, "many.vo", "reset")
+        ps = [subprocess.Popen([VO, "run", "--timeout", "0", "many.vo", "--", "migrate"], cwd=d, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True) for _ in range(8)]
+        outs = [p.communicate(timeout=120 * SLOW)[0].strip().splitlines() for p in ps]
+        applied = []
+        for o in outs:
+            if not o or not o[-1].startswith("ok ["):
+                bad_runs += 1
+                print(o)
+                continue
+            applied += [n for n in o[-1][4:-1].split(", ") if n]
+        if sorted(applied) != sorted(files):
+            bad_runs += 1
+            print(applied)
+    case(f"migrations/8 processes x {reps}: each file once, every call ok", bad_runs == 0, f"{bad_runs} bad")
+
+
+# ---------------------------------------------------------------- kvitter's files (SC-001, SC-002 of vo's spec 074)
+
+def group_kvitter(d):
+    """kvitter's 31 files: applied by migrate and by its migrate.sh loop (psql) to two databases of a
+    throwaway postgres:17.12 container give the same schema dump; the second, taken over at 31, then
+    applies nothing, and a 32nd file once. Needs docker and KVITTER (a kvitter checkout)."""
+    src = os.path.join(os.environ.get("KVITTER", os.path.expanduser("~/dev/priv/kvitter")), "db", "migrations")
+    if not shutil.which("docker") or not os.path.isdir(src):
+        print("postgres: skip kvitter (needs docker and a kvitter checkout: KVITTER)")
+        return
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    name = f"vo-postgres-kvitter-{port}"
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=secret", "-e", "POSTGRES_USER=vo",
+                    "-e", "POSTGRES_DB=vo", "-p", f"127.0.0.1:{port}:5432", "postgres:17.12"], check=True, capture_output=True)
+    try:
+        def psql(db, *a, **kw):
+            return subprocess.run(["docker", "exec", "-e", "PGUSER=vo", "-e", f"PGDATABASE={db}", name] + list(a),
+                                  capture_output=True, text=True, **kw)
+        for _ in range(120):
+            if psql("vo", "pg_isready", "-h", "127.0.0.1").returncode == 0:
+                break
+            time.sleep(0.5)
+        time.sleep(1)
+        psql("vo", "psql", "-q", "-c", "create database k1", "-c", "create database k2", "-c", "create role kvitter login password 'x'")
+        subprocess.run(["docker", "exec", name, "mkdir", "-p", "/migrations"], check=True)
+        subprocess.run(["docker", "cp", src + "/.", f"{name}:/migrations/"], check=True, capture_output=True)
+        loop = ("psql -q -c 'create table schema_migrations (name text primary key, applied_at timestamptz not null default now())' && "
+                "for f in /migrations/*.sql; do n=$(basename $f); echo \"insert into schema_migrations (name) values ('$n')\" | "
+                "psql -q -1 -v ON_ERROR_STOP=1 -f $f -f - || exit 1; done")
+        r = psql("k2", "sh", "-c", loop)
+        case("kvitter/migrate.sh's loop applies the files", r.returncode == 0, r.stderr[-300:])
+        files = {f: open(os.path.join(src, f)).read() for f in sorted(os.listdir(src)) if f.endswith(".sql")}
+        for db in ("k1", "k2"):
+            mig_program(d, Target("127.0.0.1", port, db, "vo", "secret"), "kvitter", files, db + ".vo")
+        out = mig(d, "k1.vo", "migrate")
+        case(f"kvitter/migrate applies the {len(files)} files", out == "ok [" + ", ".join(files) + "]", out[:300])
+        dumps = [psql(db, "pg_dump", "--schema-only", "-T", "vo_migrations", "-T", "schema_migrations").stdout for db in ("k1", "k2")]
+        dumps = ["\n".join(x for x in dump.splitlines() if not x.startswith(("\\restrict", "\\unrestrict"))) for dump in dumps]
+        case("kvitter/the same schema dump (SC-001)", dumps[0] == dumps[1] and len(dumps[0]) > 1000, "the dumps differ")
+        lines("kvitter/taken over at 31", mig(d, "k2.vo", "take"), "ok")
+        lines("kvitter/then nothing (SC-002)", mig(d, "k2.vo", "migrate"), "ok []")
+        files["0032_more.sql"] = "create table more_things (x int);\n"
+        mig_program(d, Target("127.0.0.1", port, "k2", "vo", "secret"), "kvitter", files, "k2.vo")
+        lines("kvitter/a 32nd file once", mig(d, "k2.vo", "migrate"), "ok [0032_more.sql]")
+        lines("kvitter/and not again", mig(d, "k2.vo", "migrate"), "ok []")
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
 GROUPS = {"unit": group_unit, "connect": group_connect, "auth": group_auth, "failures": group_failures,
           "fuzz": group_fuzz, "replay": group_replay, "parity": group_parity, "docs": group_docs, "notify": group_notify}
 SERVER_GROUPS = {"query": group_query, "types": group_types, "hostile": group_hostile, "tx": group_tx, "move": group_move,
-                 "listen": group_listen, "records": group_records}
+                 "listen": group_listen, "records": group_records, "migrations": group_migrations}
+OWN_SERVER_GROUPS = {"kvitter": group_kvitter}  # start their own throwaway server (docker)
 
 
 def main():
@@ -1335,7 +1533,7 @@ def main():
             if name in SERVER_GROUPS and not server:
                 print(f"postgres: skip {name} (needs a PostgreSQL server: --server)")
                 continue
-            fn = GROUPS.get(name) or SERVER_GROUPS.get(name)
+            fn = GROUPS.get(name) or SERVER_GROUPS.get(name) or OWN_SERVER_GROUPS.get(name)
             if not fn:
                 print(f"unknown group {name} (known: {', '.join(list(GROUPS) + list(SERVER_GROUPS))})")
                 return 2
@@ -1345,7 +1543,7 @@ def main():
                 fn(d)
             ran += 1
         if not server and not wanted:
-            print("postgres: skip query, types, hostile, tx, move, listen, records (need a PostgreSQL server: --server)")
+            print("postgres: skip query, types, hostile, tx, move, listen, records, migrations (need a PostgreSQL server: --server)")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f"postgres: {ran} groups, {cases} cases, {len(failures)} failures")

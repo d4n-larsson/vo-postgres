@@ -105,12 +105,45 @@ database made for these tests.
 `VOLANG` names a checkout of volang: the `move` group compares `tests/notes-api` with the SQLite form
 of the same service, volang's `examples/notes-api`. Without it that comparison is skipped.
 
+## Migrations
+
+A program keeps its schema as numbered SQL files in `migrations/SET/` beside its entry file, as with
+`std.sqlite`, and brings the database up to date with the same four functions:
+
+```text
+import postgres.client;
+import std.migrations;
+
+let applied = try client.migrate(db, migrations.named("store"));
+```
+
+`migrate` applies each file the database lacks, in number order, each in a transaction of its own
+together with its row in the table `vo_migrations` (the set, number, name, SHA-256, `run` or
+`taken_over`, and when). Each transaction first takes the advisory lock `pg_advisory_xact_lock(7623198501)`,
+waiting up to 60 s (`lock_timeout`), so instances starting together apply each file once. A file is sent
+as one simple query, so it may hold many statements, `$$` bodies and triggers. A file that fails leaves
+nothing of itself: `failed: NAME line N: error: 42601 ...` (the line when the server names a position).
+`migrate_to(db, set, n)` stops after file `n`; `migration_status(db, set)` names the missing files and
+changes nothing; `take_over(db, set, n)` notes files 1 to `n` as applied without running them.
+
+A database whose tables a script made (kvitter's `db/migrate.sh`): move the files to
+`migrations/kvitter/` beside the entry file, unchanged, and call `take_over(db, migrations.named("kvitter"), 31)`
+once (a command of the program's own); from then on `migrate` applies the files after 31. The script's
+`schema_migrations` is not touched.
+
+The `migrations` group (`--server`) covers the four functions and 8 processes migrating at once; the
+`kvitter` group applies kvitter's files with `migrate` and with its script to two databases of a
+throwaway `postgres:17.12` container and compares their schema dumps (needs docker and `KVITTER`, a
+kvitter checkout).
+
 ## Releases
 
 A version is a tag `vMAJOR.MINOR.PATCH`. The package is the folder `src/`. The tag 0.1.0 is older
 than that and has its files at the top: pin it without `#src`. The package imports only `std`, so it
 has no `vo.packages`.
 
+- **0.6.0** (needs vo 0.17.0, for `std.migrations`): `migrate`, `migrate_to`, `migration_status` and
+  `take_over`, as in `std.sqlite`.
 - **0.5.0** (needs vo 0.12.0): `atomically(db, f)` is `transaction` for an `f` that returns
   `result[void]`, which vo 0.13.0 refuses as `transaction`'s `T` (E0301).
 - **0.4.0** (needs vo 0.12.0, for `std.json`'s `from_row`):

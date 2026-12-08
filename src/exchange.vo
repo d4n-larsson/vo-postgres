@@ -85,3 +85,45 @@ export fn round_trip[E: effects](
     }
     return ok(a);
 }
+
+# The line of text_value a position the server reports (1-based, in characters) is on.
+#     line_of("a;\nb", 4) is 2
+export fn line_of(text_value: str, position: int) -> int {
+    var line = 1;
+    var at = 1;
+    for c in chars(text_value) {
+        if at >= position {
+            return line;
+        }
+        if c == "\n" {
+            set line = line + 1;
+        }
+        set at = at + 1;
+    }
+    return line;
+}
+
+# A migration file sent as one simple query, inside the open transaction: "" when every statement ran,
+# else the server's failure as "line N: KIND: SQLSTATE MESSAGE" (no line when the server names no
+# position: a statement that failed while it ran).
+#     script(new Conn { id: 0, peer: "" }, "select 1", 1000) == err("connection: the connection is closed") is true
+export fn script[E: effects](c: tcp.Conn[uses E], text_value: str, ms: int) -> result[str] uses E {
+    try link.deliver(c, wire.simple_query(text_value), ms);
+    var problem = "";
+    while true {
+        let m = try link.receive(c, ms);
+        if m.kind == 90 {
+            return ok(problem);
+        }
+        if m.kind == 69 {
+            let f = try wire.failure(m.body);
+            if f.position > 0 {
+                set problem = "line " + str(line_of(text_value, f.position)) + ": " + wire.failure_text(f, 0);
+            } else {
+                set problem = wire.failure_text(f, 0);
+            }
+        } else if m.kind != 84 and m.kind != 68 and m.kind != 67 and m.kind != 73 and m.kind != 78 and m.kind != 83 and m.kind != 65 {
+            return err("protocol: an unexpected message in the answer to a migration file");
+        }
+    }
+}

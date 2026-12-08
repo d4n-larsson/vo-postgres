@@ -8,6 +8,7 @@
 # literal `?`. The connection is encrypted and the server verified unless Options.plain_text is set.
 # Every failure is an err whose first word says what kind it is: constraint, readonly, busy, error
 # (the connection stays usable), auth, tls, timeout, connection, protocol (it is closed).
+# Schema migrations (std.migrations): `try client.migrate(db, migrations.named("store"))`, as with std.sqlite.
 import postgres.exchange;
 import postgres.link;
 import postgres.signin;
@@ -17,6 +18,7 @@ import postgres.wire;
 import std.bytes;
 import std.crypto;
 import std.json;
+import std.migrations;
 import std.option;
 import std.tcp;
 
@@ -666,4 +668,217 @@ export fn int_list(items: list[int]) -> Value {
 #     text_list(["a,b", "c"]) == Value.text("{\"a,b\",\"c\"}") is true
 export fn text_list(items: list[str]) -> Value {
     return Value.text(values.array_of(items));
+}
+
+const migration_table = "create table if not exists vo_migrations (set_name text not null, number integer not null, name text not null, sha256 text not null, how text not null, applied_at timestamptz not null default now(), primary key (set_name, number))";
+
+fn migration_rows[E: effects](
+    db: Database[uses E],
+    s: migrations.Set
+) -> result[list[migrations.Applied]] uses E {
+    let rows: list[migrations.Applied] = try query_as(
+        db,
+        sql("select number, name, sha256 from vo_migrations where set_name = ? order by number"),
+        [Value.text(s.name)]
+    );
+    return ok(rows);
+}
+
+fn migration_noted[E: effects](
+    db: Database[uses E],
+    s: migrations.Set,
+    f: migrations.File,
+    how: str
+) -> result[void] uses E {
+    let _ = try exec(
+        db,
+        sql(
+            "insert into vo_migrations (set_name, number, name, sha256, how) values (?, ?, ?, ?, ?)"
+        ),
+        [
+            Value.text(s.name),
+            Value.integer(f.number),
+            Value.text(f.name),
+            Value.text(f.sha256),
+            Value.text(how)
+        ]
+    );
+    return ok();
+}
+
+fn migration_number(s: migrations.Set, number: int) -> result[void] {
+    if number < 1 or number > len(s.files) {
+        return err("error: no file number " + str(number) + " in " + s.name);
+    }
+    return ok();
+}
+
+# A transaction holding the migration lock (an advisory lock of the database, key 7623198501, waited
+# for 60 s), with the bookkeeping table made.
+fn migration_begin[E: effects](db: Database[uses E]) -> result[void] uses E {
+    if db.in_transaction {
+        return err("error: a transaction is already open");
+    }
+    let none = new list[Value];
+    let _ = try run(db, sql("begin"), none);
+    set db.in_transaction = true;
+    match migration_locked(db) {
+        case ok() {
+            return ok();
+        }
+        case err(e) {
+            migration_abort(db);
+            if find(e, "busy: 55P03") == 0 {
+                return err("busy: another process held the migration lock for 60000 ms");
+            }
+            return err(e);
+        }
+    }
+}
+
+fn migration_locked[E: effects](db: Database[uses E]) -> result[void] uses E {
+    let none = new list[Value];
+    let _ = try run(db, sql("set local lock_timeout = '60s'"), none);
+    let _ = try run(db, sql("select pg_advisory_xact_lock(7623198501)"), none);
+    let _ = try run(db, sql(migration_table), none);
+    return ok();
+}
+
+fn migration_abort[E: effects](db: Database[uses E]) uses E {
+    set db.in_transaction = false;
+    roll_back(db);
+}
+
+fn migration_commit[E: effects](db: Database[uses E]) -> result[void] uses E {
+    set db.in_transaction = false;
+    let _ = try run(db, sql("commit"), new list[Value]);
+    return ok();
+}
+
+fn migration_next[E: effects](db: Database[uses E], s: migrations.Set, number: int) -> result[str]
+    uses E {
+    # under the lock: the next missing file up to number applied with its row; its name, or "" when none is left
+    let left = try migrations.missing(s, try migration_rows(db, s));
+    if len(left) == 0 or left[0].number > number {
+        return ok("");
+    }
+    let f = left[0];
+    if db.closed {
+        return err(closed_text(db));
+    }
+    match exchange.script(db.conn, f.text, db.statement_ms) {
+        case ok(problem) {
+            if problem != "" {
+                set db.failed = true;
+                return err("failed: " + f.name + " " + problem);
+            }
+        }
+        case err(e) {
+            if link.ends_connection(e) {
+                shut(db);
+            }
+            return err("failed: " + f.name + " " + e);
+        }
+    }
+    try migration_noted(db, s, f, "run");
+    return ok(f.name);
+}
+
+fn migration_steps[E: effects](
+    db: Database[uses E],
+    s: migrations.Set,
+    number: int
+) -> result[list[str]] uses E {
+    var applied = new list[str];
+    for _ in 0..number + 1 {
+        try migration_begin(db);
+        match migration_next(db, s, number) {
+            case ok(name) {
+                try migration_commit(db);
+                if name == "" {
+                    return ok(applied);
+                }
+                push(applied, name);
+            }
+            case err(e) {
+                migration_abort(db);
+                return err(e);
+            }
+        }
+    }
+    return ok(applied);
+}
+
+# Applies the files of s the database lacks, in order, each in a transaction of its own with its row in the table
+# vo_migrations, holding the migration lock (an advisory lock, waited for 60 s): the names applied. A file that fails
+# leaves nothing of itself: err("failed: NAME line N: MESSAGE"); an applied file since edited is err("changed: ..."), a
+# row this program has no file for err("newer: ..."), and nothing is applied. As std.sqlite's migrate.
+#     migrate(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, new migrations.Set { name: "store", files: new list[migrations.File] }) == err("connection: closed") is true
+export fn migrate[E: effects](db: Database[uses E], s: migrations.Set) -> result[list[str]] uses E {
+    return migration_steps(db, s, len(s.files));
+}
+
+# migrate, stopping after file number; err("error: no file number N in SET") for a number the set does not have.
+#     migrate_to(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, new migrations.Set { name: "store", files: new list[migrations.File] }, 1) == err("error: no file number 1 in store") is true
+export fn migrate_to[E: effects](
+    db: Database[uses E],
+    s: migrations.Set,
+    number: int
+) -> result[list[str]] uses E {
+    try migration_number(s, number);
+    return migration_steps(db, s, number);
+}
+
+# The names of the files of s the database lacks ([] when it is up to date), or the err migrate would give. Changes
+# nothing: no table, no lock.
+#     migration_status(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, new migrations.Set { name: "store", files: new list[migrations.File] }) == err("connection: closed") is true
+export fn migration_status[E: effects](db: Database[uses E], s: migrations.Set) -> result[list[str]]
+    uses E {
+    var rows = new list[migrations.Applied];
+    let found = try query(
+        db,
+        sql("select to_regclass('vo_migrations') is not null as found"),
+        new list[Value]
+    );
+    if try int_column(found[0], "found") == 1 {
+        set rows = try migration_rows(db, s);
+    }
+    var names = new list[str];
+    for f in try migrations.missing(s, rows) {
+        push(names, f.name);
+    }
+    return ok(names);
+}
+
+fn migration_take[E: effects](db: Database[uses E], s: migrations.Set, number: int) -> result[void]
+    uses E {
+    if len(try migration_rows(db, s)) > 0 {
+        return err("refused: " + s.name + " already has applied migrations");
+    }
+    for i in 0..number {
+        try migration_noted(db, s, s.files[i], "taken_over");
+    }
+    return ok();
+}
+
+# Notes files 1 to number of s as applied, marked taken_over, without running them: for a database whose tables
+# exist already (made by hand or another tool). err("refused: SET already has applied migrations") when the set has rows.
+#     take_over(new Database { conn: new Conn { id: 0, peer: "" }, statement_ms: 1, in_transaction: false, failed: false, closed: true, waiting: new list[Notification] }, new migrations.Set { name: "store", files: new list[migrations.File] }, 1) == err("error: no file number 1 in store") is true
+export fn take_over[E: effects](
+    db: Database[uses E],
+    s: migrations.Set,
+    number: int
+) -> result[void] uses E {
+    try migration_number(s, number);
+    try migration_begin(db);
+    match migration_take(db, s, number) {
+        case ok() {
+            try migration_commit(db);
+            return ok();
+        }
+        case err(e) {
+            migration_abort(db);
+            return err(e);
+        }
+    }
 }

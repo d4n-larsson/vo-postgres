@@ -389,7 +389,7 @@ RECORDS_OUT = [
     "changed 2 last_id 0",
     "1 one true true 1.5 00ff",
     "2 two false false 2.0 ",
-    "extra: unknown field; score: expected number, got string; done: missing; data: missing",
+    "extra: unknown field; score: expected number, got string; data: missing",  # (done, an Option, is none: vo 0.19.0)
     "2 rows: id=integer 1 | id=integer 2",
     "1 rows: body=text two",
     '2 rows: a=text a,b, b=text say "hi", c=integer 0, d=text back\\slash, e=text {x}, f=text , n=integer 6 | '
@@ -892,6 +892,13 @@ def stream_project(d, name):
     return work
 
 
+def more(stream):
+    data = stream.recv(4096)
+    if not data:
+        raise OSError("the service closed the stream")
+    return data
+
+
 def stream_case(d, t):
     """The example end to end: one request holds the stream, a second notifies, the first gets the event."""
     import signal
@@ -916,13 +923,13 @@ def stream_case(d, t):
         stream.settimeout(5 * SLOW)
         stream.sendall(b"GET /events HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")
         while b"\r\n\r\n" not in got:
-            got += stream.recv(4096)
+            got += more(stream)
         time.sleep(0.5 * SLOW)  # the handler connects and listens
         t0 = time.time()
         post = socket.create_connection(("127.0.0.1", port), timeout=5 * SLOW)
         post.sendall(b"POST /notes HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
         while b"data: hello" not in got:
-            got += stream.recv(4096)
+            got += more(stream)
         took = time.time() - t0
         answer = post.recv(4096)
         post.close()

@@ -77,15 +77,16 @@ export fn put_cstr(out: list[int], s: str) {
 # One message: its type byte (0 for the two that have none), its length, its body.
 #     message(83, new list[int]) == bytes.from_ints([83, 0, 0, 0, 4]) is true
 export fn message(kind: int, body: list[int]) -> bytes {
-    var out = new list[int];
+    return framed(kind, bytes.from_ints(body));
+}
+
+fn framed(kind: int, body: bytes) -> bytes {
+    var head = new list[int];
     if kind != 0 {
-        push(out, kind);
+        push(head, kind);
     }
-    put32(out, len(body) + 4);
-    for x in body {
-        push(out, x);
-    }
-    return bytes.from_ints(out);
+    put32(head, len(body) + 4);
+    return bytes.from_ints(head) + body;
 }
 
 # The request to switch to TLS, sent first.
@@ -153,10 +154,8 @@ export fn sasl_response(data: bytes) -> bytes {
 # and results are in text form; the server gives each parameter the type the statement implies.
 #     statement("select 1", new list[Field])[0] is 80
 export fn statement(text_value: str, params: list[Field]) -> bytes {
-    var parse = new list[int];
-    push(parse, 0);
-    put_cstr(parse, text_value);
-    put16(parse, 0);
+    # Parse: no name, the text and its zero byte, no parameter types.
+    let parse = bytes.from_ints([0]) + bytes.from_text(text_value) + bytes.from_ints([0, 0, 0]);
     var bind = new list[int];
     push(bind, 0);
     push(bind, 0);
@@ -174,7 +173,7 @@ export fn statement(text_value: str, params: list[Field]) -> bytes {
     var execute = new list[int];
     push(execute, 0);
     put32(execute, 0);
-    return message(80, parse) + message(66, bind) + message(68, [80, 0]) + message(69, execute) + message(83, new list[int]);
+    return framed(80, parse) + message(66, bind) + message(68, [80, 0]) + message(69, execute) + message(83, new list[int]);
 }
 
 # A simple query: the statements of text_value run in turn, with no parameters (a migration file).

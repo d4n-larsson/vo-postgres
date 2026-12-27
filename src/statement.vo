@@ -165,6 +165,12 @@ export fn rewrite(s: str) -> result[Rewritten] {
     var ended = false;
     var i = 0;
     while i < n {
+        let b = byte_at(s, i);
+        # Letters, digits, spaces and ( ) * + , mean nothing here: most of a statement, passed over fast.
+        if not ended and (b > 63 or b == 32 or b == 10 or (b >= 48 and b <= 57) or (b >= 40 and b <= 44)) {
+            set i = i + 1;
+            continue;
+        }
         let blank = try after_blank(s, i);
         if blank != i {
             set i = blank;
@@ -178,11 +184,10 @@ export fn rewrite(s: str) -> result[Rewritten] {
             set i = text_value;
             continue;
         }
-        let c = byte_at(s, i);
-        if c == 59 {
+        if b == 59 {
             set ended = true;
         }
-        if c != 63 {
+        if b != 63 {
             set i = i + 1;
             continue;
         }

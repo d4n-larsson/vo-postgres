@@ -143,6 +143,7 @@ A version is a tag `vMAJOR.MINOR.PATCH`. The package is the folder `src/`. The t
 than that and has its files at the top: pin it without `#src`. The package imports only `std`, so it
 has no `vo.packages`.
 
+- **0.6.1** (needs vo 0.17.0): a statement costs less to send, long ones most. Nothing else changes.
 - **0.6.0** (needs vo 0.17.0, for `std.migrations`): `migrate`, `migrate_to`, `migration_status` and
   `take_over`, as in `std.sqlite`.
 - **0.5.0** (needs vo 0.12.0): `atomically(db, f)` is `transaction` for an `f` that returns

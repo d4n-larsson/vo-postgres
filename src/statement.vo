@@ -152,6 +152,38 @@ fn after_text(s: str, i: int) -> result[int] {
     return ok(i);
 }
 
+fn has_any(s: str, marks: list[str]) -> bool {
+    for mark in marks {
+        if find(s, mark) >= 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+# Where each parameter of s is, when s has no marks but `'` and `?` (nearly every statement): between two
+# quotes is a string, and a `?` anywhere else is a parameter. err when s must be read byte by byte.
+fn plain_parameters(s: str) -> result[list[int]] {
+    let parts = split(s, "'");
+    if len(parts) % 2 == 0 or has_any(s, ["\"", "$", "--", "/*", ";", "??", "\\"]) {
+        return err("");
+    }
+    var places = new list[int];
+    var at = 0;
+    for i in 0..len(parts) {
+        if i % 2 == 0 and find(parts[i], "?") >= 0 {
+            var place = at - 1;
+            let pieces = split(parts[i], "?");
+            for piece in slice(pieces, 0, len(pieces) - 1) {
+                set place = place + len(piece) + 1;
+                push(places, place);
+            }
+        }
+        set at = at + len(parts[i]) + 1;
+    }
+    return ok(places);
+}
+
 # The statement as the server takes it: each `?` outside strings, quoted names, comments and
 # dollar-quoted text becomes `$1`, `$2`, ...; `??` is a literal `?`. err for `$1` (write `?`), for more
 # than one statement, and for text that ends inside a string or comment.
@@ -164,6 +196,21 @@ export fn rewrite(s: str) -> result[Rewritten] {
     var count = 0;
     var ended = false;
     var i = 0;
+    match plain_parameters(s) {
+        case ok(places) {
+            for place in places {
+                set count = count + 1;
+                push(made, slice(s, from, place));
+                push(made, "$" + str(count));
+                push(written, slice(s, from, place));
+                push(written, "?");
+                set from = place + 1;
+            }
+            set i = n;
+        }
+        case err(_) {
+        }
+    }
     while i < n {
         let b = byte_at(s, i);
         # Letters, digits, spaces and ( ) * + , mean nothing here: most of a statement, passed over fast.
